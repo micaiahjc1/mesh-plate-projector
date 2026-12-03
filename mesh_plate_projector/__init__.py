@@ -7,7 +7,10 @@ from bpy_extras.io_utils import ImportHelper
 
 from .capture import (
     PLATEPROJECTOR_OT_capture,
+    PLATEPROJECTOR_OT_prepare_fracture,
     PLATEPROJECTOR_OT_remove,
+    can_remove_prepared,
+    prepared_projection,
     projection_modifier,
 )
 from .bake import PLATEPROJECTOR_OT_export_uv_texture
@@ -176,7 +179,10 @@ class PLATEPROJECTOR_PT_panel(bpy.types.Panel):
         targets = projection_targets(context)
         batch = settings.target_mode != 'ACTIVE'
         active_mod = projection_modifier(obj)
+        native = prepared_projection(obj)
         captured = sum(projection_modifier(target) is not None for target in targets) if batch else bool(active_mod)
+        removable = sum(bool(projection_modifier(t) or can_remove_prepared(t)) for t in targets) if batch else bool(
+            active_mod or can_remove_prepared(obj))
         if context.mode != 'OBJECT':
             layout.label(text="Switch to Object Mode to capture", icon='INFO')
         elif batch:
@@ -195,17 +201,23 @@ class PLATEPROJECTOR_PT_panel(bpy.types.Panel):
         col.operator("object.capture_plate_projection", text=f"{action} on {noun}", icon='CAMERA_DATA').as_copy = False
         copy_label = "Capture Evaluated Copies" if batch else "Capture Evaluated Copy"
         col.operator("object.capture_plate_projection", text=copy_label, icon='DUPLICATE').as_copy = True
+        fracture = layout.row()
+        fracture.enabled = bool(col.enabled or captured or (native if not batch else any(
+            prepared_projection(target) for target in targets)))
+        fracture.operator("object.prepare_plate_fracture", text="Project for Fracture", icon='MOD_BOOLEAN')
 
-        if batch and captured:
-            noun = "Projection" if captured == 1 else "Projections"
-            layout.operator("object.remove_plate_projection", text=f"Remove {captured} {noun}", icon='X')
+        if batch and removable:
+            noun = "Projection" if removable == 1 else "Projections"
+            layout.operator("object.remove_plate_projection", text=f"Remove {removable} {noun}", icon='X')
         if active_mod and not batch:
             tree = active_mod.node_group
             layout.label(text=f"Captured at {tree.get('capture_frame')} · {tree.get('source_camera')}")
-        if active_mod:
+        elif native and not batch:
+            layout.label(text="Projection stored on mesh faces", icon='MESH_DATA')
+        if active_mod or native:
             export = "Export Active Mesh UV Texture…" if batch else "Export UV Texture…"
             layout.operator("object.export_plate_uv_texture", text=export, icon='EXPORT')
-        if active_mod and not batch:
+        if removable and not batch:
             layout.operator("object.remove_plate_projection", icon='X')
 
 
@@ -216,6 +228,7 @@ classes = (
     PLATEPROJECTOR_OT_remove_target_collection,
     PLATEPROJECTOR_OT_open,
     PLATEPROJECTOR_OT_capture,
+    PLATEPROJECTOR_OT_prepare_fracture,
     PLATEPROJECTOR_OT_remove,
     PLATEPROJECTOR_OT_export_uv_texture,
     PLATEPROJECTOR_PT_panel,

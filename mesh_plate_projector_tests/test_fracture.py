@@ -9,6 +9,7 @@ import tempfile
 import unittest
 
 import addon_utils
+import bmesh
 import bpy
 import numpy as np
 from bpy_extras.object_utils import world_to_camera_view
@@ -243,6 +244,146 @@ class Fracture(unittest.TestCase):
             # this mode. It may discard empty/sliver cells during application.
             self.verify_rbdlab_dynamics(*self.vendor_fracture(r, 20, 30), "rbdlab-particles")
 
+    def test_rbdlab_project_intact_before_default_cell(self):
+        self.verify_intact_projection(particles=False)
+
+    def test_rbdlab_commit_existing_projection_before_particle_cell(self):
+        self.verify_intact_projection(particles=True)
+
+    def test_rbdlab_intact_without_materials(self):
+        self.wall.data.materials.clear()
+        self.check_two_inherited_halves()
+
+    def test_rbdlab_intact_with_unused_empty_material_slot(self):
+        self.wall.data.materials.append(None)
+        self.check_two_inherited_halves()
+
+    def test_rbdlab_intact_with_object_material_override(self):
+        slot = self.wall.material_slots[0]
+        slot.link = 'OBJECT'
+        slot.material = bpy.data.materials.new("Object override")
+        self.check_two_inherited_halves()
+
+    def check_two_inherited_halves(self):
+        r = self.vendor_setup()
+        r.rbdlab_cf_source = {'VERT_CHILD'}
+        r.rbdlab_cf_source_limit = 2
+        r.rbdlab_cf_noise = 0.0
+        with self.viewport_override():
+            self.proj.data.type = 'PERSP'
+            # Triangulate one end of the box. One of its two capped halves
+            # will have the same face count as the original seven-face mesh.
+            mesh = self.wall.data
+            bm = bmesh.new()
+            bm.from_mesh(mesh)
+            end = max(bm.faces, key=lambda f: f.calc_center_median().x)
+            bmesh.ops.triangulate(bm, faces=[end])
+            bm.to_mesh(mesh)
+            bm.free()
+            seeds = bpy.data.meshes.new("Symmetric split points")
+            seeds.from_pydata([(-.6,0,0), (.6,0,0)], [], [])
+            child = bpy.data.objects.new("Cell scatter source", seeds)
+            self.scene.collection.objects.link(child)
+            child.parent = self.wall
+            activate(self.wall)
+            self.assertEqual(bpy.ops.object.prepare_plate_fracture(), {'FINISHED'})
+            material = self.wall.material_slots[mesh.polygons[0].material_index].material
+            attr, = (n.attribute_name for n in material.node_tree.nodes if n.type == 'ATTRIBUTE')
+            self.assertTrue(bpy.ops.object.remove_plate_projection.poll())
+            _, chunks, inner = self.vendor_fracture(r, 2, 2)
+            self.assertEqual(self.check_inherited_faces(chunks, inner, material, attr)[:2], (11, 4))
+            self.assertIn(len(mesh.polygons), [len(piece.data.polygons) for piece in chunks])
+            for piece in chunks:
+                activate(piece)
+                self.assertFalse(bpy.ops.object.remove_plate_projection.poll(), piece.name)
+
+    def verify_intact_projection(self, particles):
+        r = self.vendor_setup()
+        r.ui.use_auto_uv_cube_projection = True
+        if particles:
+            r.rbdlab_cf_source = {'PARTICLE_OWN'}
+            r.particle_count = r.rbdlab_cf_source_limit = 30
+            r.rbdlab_cf_noise = 0.0
+        else:
+            r.rbdlab_cf_fast_exact = 'FAST'
+        with self.viewport_override():
+            activate(self.wall)
+            # Perspective across a tilted image plane makes both numerators
+            # and depth vary. An ordinary two-channel camera UV cannot pass.
+            self.proj.data.type = 'PERSP'
+            self.proj.data.lens = 32
+            self.proj.location = (2, -6, 3)
+            self.proj.rotation_euler = (Vector((0, 0, 2)) - self.proj.location).to_track_quat('-Z', 'Y').to_euler()
+            self.wall.data.uv_layers.remove(self.wall.data.uv_layers.active)
+            bpy.context.view_layer.update()
+            original_camera = self.proj
+            self.proj = original_camera.copy()
+            self.proj.data = original_camera.data.copy()
+            self.scene.collection.objects.link(self.proj)
+            self.proj.name = "Reference camera for pixel checks"
+
+            def discard_settings():
+                self.settings.camera = None
+                self.settings.image = None
+                bpy.data.objects.remove(original_camera, do_unlink=True)
+                self.scene.camera = None
+
+            if particles:
+                self.assertEqual(bpy.ops.object.capture_plate_projection(), {'FINISHED'})
+                discard_settings()
+            self.assertEqual(bpy.ops.object.prepare_plate_fracture(), {'FINISHED'})
+            if not particles:
+                discard_settings()
+            self.assertIsNone(self.ops.projection_modifier(self.wall))
+            material = self.wall.material_slots[self.wall.data.polygons[0].material_index].material
+            attr, = (n.attribute_name for n in material.node_tree.nodes if n.type == 'ATTRIBUTE')
+            # Generated pieces must inherit everything even when the projector
+            # extension cannot run callbacks or recapture an individual chunk.
+            if MODULE.startswith("bl_ext."):
+                addon_utils.disable(MODULE)
+                self.addCleanup(addon_utils.enable, MODULE)
+            else:
+                extension = importlib.import_module(MODULE)
+                extension.unregister()
+                self.addCleanup(extension.register)
+            self.assertFalse(hasattr(bpy.types.Scene, "plate_projector"))
+            _, chunks, inner = self.vendor_fracture(r, 20 if particles else 8, 30 if particles else 8)
+            self.assertEqual(bpy.ops.rbdlab.rigidbody_add(), {'FINISHED'})
+            self.assertTrue(all(o.rigid_body and o.rigid_body.type == 'ACTIVE' for o in chunks))
+            counts = self.check_inherited_faces(chunks, inner, material, attr)
+            emission(inner, (1, .08, .015))
+            rest = {obj.name: obj.matrix_world.copy() for obj in chunks}
+            name = "intact-particles" if particles else "intact-cell"
+            self.simulate_and_render(chunks, inner, rest, name)
+            print(f"Inherited original perspective capture ({name}): {len(chunks)} rigid bodies, "
+                  f"{counts[0]} exterior and {counts[1]} cut faces, {counts[2]} exterior corners", flush=True)
+
+    def check_inherited_faces(self, chunks, inner, material, attr_name):
+        exterior = cuts = corners = 0
+        center = Vector((0, 0, 2))
+        bounds = [(i, sign * half) for i, half in enumerate((1.5, .45, 1.0)) for sign in (-1, 1)]
+        for obj in chunks:
+            self.assertIsNone(self.ops.projection_modifier(obj))
+            coords = obj.data.attributes[attr_name]
+            self.assertEqual((coords.domain, coords.data_type), ('CORNER', 'FLOAT_VECTOR'))
+            for face in obj.data.polygons:
+                positions = [obj.matrix_world @ obj.data.vertices[i].co for i in face.vertices]
+                # Identify the original box faces independently from RBDLab's material slots.
+                on_shell = any(all(abs((p - center)[axis] - plane) < 5e-5 for p in positions)
+                               for axis, plane in bounds)
+                self.assertEqual(obj.material_slots[face.material_index].material, material if on_shell else inner)
+                if on_shell:
+                    exterior += 1
+                    for li, position in zip(face.loop_indices, positions):
+                        u, v, depth = world_to_camera_view(self.scene, self.proj, position)
+                        expected = Vector((u * depth, v * depth, depth))
+                        self.assertLess((coords.data[li].vector - expected).length, 2e-5)
+                        corners += 1
+                else:
+                    cuts += 1
+        self.assertGreater(min(exterior, cuts), 0)
+        return exterior, cuts, corners
+
     def verify_rbdlab_dynamics(self, target, chunks, inner, proof_name):
         self.assertEqual(bpy.ops.rbdlab.rigidbody_add(), {'FINISHED'})
         self.assertTrue(all(o.rigid_body and o.rigid_body.type == 'ACTIVE' for o in chunks))
@@ -394,7 +535,12 @@ if __name__ == '__main__':
     if VENDOR:
         names.extend(['test_rbdlab_capture_before_fracture_diagnostic',
                       'test_rbdlab_applied_fracture_pinned_through_bullet',
-                      'test_rbdlab_native_particle_scatter_through_bullet'])
+                      'test_rbdlab_native_particle_scatter_through_bullet',
+                      'test_rbdlab_project_intact_before_default_cell',
+                      'test_rbdlab_commit_existing_projection_before_particle_cell',
+                      'test_rbdlab_intact_without_materials',
+                      'test_rbdlab_intact_with_unused_empty_material_slot',
+                      'test_rbdlab_intact_with_object_material_override'])
     result = unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite(Fracture(n) for n in names))
     if not result.wasSuccessful():
         raise RuntimeError("Fracture integration failed")

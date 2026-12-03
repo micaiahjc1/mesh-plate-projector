@@ -18,7 +18,7 @@ def main():
     parser.add_argument("blender", help="Path to the Blender 4.2 executable")
     parser.add_argument("zip", type=Path, help="Extension ZIP to install")
     parser.add_argument("--only", choices=("workflow", "capture", "batch", "shader", "bake", "interior",
-                                           "fracture", "rigidbody", "ui"),
+                                           "prepare", "fracture", "rigidbody", "ui"),
                         help="Run a single group")
     parser.add_argument("--ui", action="store_true", help="Also open a disposable Blender window to test panel drawing")
     parser.add_argument("--scratch", type=Path, default=Path.cwd(),
@@ -72,6 +72,12 @@ def main():
             return output
         base = ["-b", "-t", "2", "--disable-autoexec", "--factory-startup"]
         live_batch = [*base, "--python-exit-code", "1", "--python", str(HERE / "test_live_batch.py")]
+        def verify_prepared_footage():
+            run("Prepare existing captures without the original projector", live_batch, {"MPP_STAGE": "prepare_existing"})
+            run("Play prepared footage with the projector extension disabled", live_batch,
+                {"BLENDER_USER_RESOURCES": str(work / "clean-profile"), "MPP_STAGE": "reopen_prepared"})
+            run("Restore original materials on reopened intact walls", live_batch, {"MPP_STAGE": "restore_prepared"})
+
         previous_has_collection_targets = False
         run("Validate extension", [*base, "--command", "extension", "validate", str(archive)])
         if args.previous:
@@ -96,12 +102,14 @@ def main():
             run("Open and update prior release capture", [*base, "--python-exit-code", "1", "--python",
                 str(HERE / "test_workflow.py")], {"MPP_STAGE": "legacy_open"})
             if previous_has_collection_targets:
+                verify_prepared_footage()
                 run("Open and update prior release collection capture", live_batch, {"MPP_STAGE": "upgrade_open"})
         groups = {
             "workflow": "test_workflow.py", "capture": "verify_capture.py",
             "batch": "test_batch.py",
             "shader": "test_shader.py", "bake": "test_bake.py",
             "interior": "test_cut_material.py", "fracture": "test_fracture.py", "rigidbody": "test_rigid_body.py",
+            "prepare": "test_prepare.py",
         }
         for name, script in groups.items():
             if args.only and args.only != name:
@@ -115,6 +123,7 @@ def main():
                 run("Save unbaked collection projection", live_batch)
                 run("Reopen and render two live footage frames", live_batch,
                     {"BLENDER_USER_RESOURCES": str(work / "clean-profile"), "MPP_STAGE": "reopen"})
+                verify_prepared_footage()
             if name == "fracture" and args.rbdlab_boolean:
                 run("RBDLab Boolean Fracture", [*base, "--python-exit-code", "1", "--python",
                     str(HERE / "test_rbdlab_boolean.py")])

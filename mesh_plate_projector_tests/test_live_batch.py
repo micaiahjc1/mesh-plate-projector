@@ -10,6 +10,7 @@ import numpy as np
 WORK = Path(os.environ["MPP_FIXTURES"])
 MODULE = os.environ["MPP_MODULE"]
 SHOT = WORK / "live-collection.blend"
+FRACTURE_SHOT = WORK / "live-collection-fracture.blend"
 COLORS = (((1, 0, 0), (0, 1, 0)), ((0, 0, 1), (1, 1, 0)))
 
 
@@ -71,11 +72,27 @@ def save_capture():
     bpy.ops.wm.save_as_mainfile(filepath=str(SHOT))
 
 
-def verify_render():
-    assert not addon_utils.check(MODULE)[1]
+def prepare_existing_capture():
+    assert addon_utils.enable(MODULE)
     bpy.ops.wm.open_mainfile(filepath=str(SHOT))
+    scene = bpy.context.scene
+    assert "Projection camera" not in scene.objects
+    scene.frame_set(2)
+    scene.plate_projector.image = None
+    assert bpy.ops.object.prepare_plate_fracture() == {'FINISHED'}
+    assert all(not bpy.data.objects[side].modifiers for side in ("Left", "Right"))
+    bpy.ops.wm.save_as_mainfile(filepath=str(FRACTURE_SHOT))
+    print("PASS Prepared two previously captured walls after they moved and their projector was deleted")
+
+
+def verify_render(prepared=False):
+    assert not addon_utils.check(MODULE)[1]
+    bpy.ops.wm.open_mainfile(filepath=str(FRACTURE_SHOT if prepared else SHOT))
     assert not addon_utils.check(MODULE)[1] and not bpy.data.objects.get("Projection camera")
-    assert all(len(mesh.uv_layers) == 0 for mesh in bpy.data.meshes)
+    if prepared:
+        assert all(not bpy.data.objects[side].modifiers for side in ("Left", "Right"))
+    else:
+        assert all(len(mesh.uv_layers) == 0 for mesh in bpy.data.meshes)
     scene = bpy.context.scene
     for frame, (original_left, original_right) in enumerate(COLORS, start=1):
         scene.frame_set(frame)
@@ -88,7 +105,18 @@ def verify_render():
         for x, expected in ((20, original_right), (60, original_left)):
             np.testing.assert_allclose(rgba[20, x], (*expected, 1), atol=0.005, rtol=0)
         bpy.data.images.remove(image)
-    print("PASS Both UV-free meshes retained and played their own portion of the plate after swapping sides and reopening without the extension")
+    print("PASS Both meshes retained and played their own portion of the plate after swapping sides and reopening without the extension")
+
+
+def restore_prepared_capture():
+    assert addon_utils.enable(MODULE)
+    bpy.ops.wm.open_mainfile(filepath=str(FRACTURE_SHOT))
+    assert bpy.ops.object.remove_plate_projection() == {'FINISHED'}
+    for side in ("Left", "Right"):
+        obj = bpy.data.objects[side]
+        assert not obj.material_slots and not obj.modifiers
+        assert all(not attr.name.startswith("plate_") for attr in obj.data.attributes)
+    print("PASS Reopened intact walls restored their original slotless meshes")
 
 
 def verify_upgraded_capture():
@@ -113,6 +141,12 @@ def verify_upgraded_capture():
 stage = os.environ.get("MPP_STAGE")
 if stage == "reopen":
     verify_render()
+elif stage == "prepare_existing":
+    prepare_existing_capture()
+elif stage == "reopen_prepared":
+    verify_render(prepared=True)
+elif stage == "restore_prepared":
+    restore_prepared_capture()
 elif stage == "upgrade_open":
     verify_upgraded_capture()
 else:

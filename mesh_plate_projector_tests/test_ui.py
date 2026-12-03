@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import time
 import traceback
+import sys
 
 import addon_utils
 import bpy
@@ -19,10 +20,33 @@ trace = []
 tab_attempt = 0
 last_stage = None
 stage_started = None
+panel_draws = 0
+last_window_check = 0
+
+
+def restore_minimized_test_windows():
+    # Blender skips all panel draws while minimized. Include only native
+    # Blender windows owned by this test's UI thread and leave focus alone.
+    import ctypes
+    from ctypes import wintypes
+    windows = ctypes.windll.user32
+    def restore(handle, unused):
+        hwnd = wintypes.HWND(handle)
+        if windows.IsIconic(hwnd):
+            class_name = ctypes.create_unicode_buffer(64)
+            windows.GetClassNameW(hwnd, class_name, len(class_name))
+            if class_name.value == 'GHOST_WindowClass':
+                windows.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE
+                print("Restored minimized Blender test window", flush=True)
+        return True
+    callback = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)(restore)
+    windows.EnumThreadWindows(ctypes.windll.kernel32.GetCurrentThreadId(), callback, 0)
 
 
 def observe_after_draw(self, context):
+    global panel_draws
     if self.layout and context.area.type == 'VIEW_3D':
+        panel_draws += 1
         settings = context.scene.plate_projector
         state = (settings.image.source if settings.image else "EMPTY",
                  bool(module.projection_modifier(context.active_object)))
@@ -37,14 +61,25 @@ panel.append(observe_after_draw)
 
 
 def tick():
-    global stage, tab_attempt, last_stage, stage_started
+    global stage, tab_attempt, last_stage, stage_started, last_window_check
     try:
         if stage != last_stage:
-            print("UI stage", stage, flush=True)
+            print(f"UI stage {stage}, panel draws {panel_draws}", flush=True)
             last_stage = stage
             stage_started = time.monotonic()
-        if time.monotonic() - stage_started > 35:
-            raise RuntimeError(f"Sidebar timed out at {stage} with observed states {observed}")
+        now = time.monotonic()
+        if sys.platform == 'win32' and now - last_window_check > 1:
+            restore_minimized_test_windows()
+            last_window_check = now
+        if now - stage_started > 35:
+            scene = bpy.context.scene
+            plate = scene.plate_projector.image
+            windows = [(w.screen.name, [(r.active_panel_category, r.width, r.height)
+                       for a in w.screen.areas if a.type == 'VIEW_3D'
+                       for r in a.regions if r.type == 'UI']) for w in bpy.context.window_manager.windows]
+            raise RuntimeError(f"Sidebar timed out at {stage}: scene {scene.name}, image "
+                               f"{(plate.name, plate.source) if plate else None}, windows {windows}, "
+                               f"{panel_draws} panel draws, observed {observed}, batch {batch_draws}")
         windows = bpy.context.window_manager.windows
         if stage in {"open_dialog", "export_dialog"}:
             for dialog in windows:
@@ -110,6 +145,25 @@ def tick():
             elif stage == "after_redo":
                 assert module.projection_modifier(bpy.context.active_object)
                 trace.append("capture undo and redo")
+                assert bpy.ops.object.prepare_plate_fracture('EXEC_DEFAULT', True) == {'FINISHED'}
+                stage = "prepared"
+            elif stage == "prepared":
+                assert not module.projection_modifier(bpy.context.active_object)
+                assert module.prepared_projection(bpy.context.active_object)
+                assert bpy.ops.ed.undo() == {'FINISHED'}
+                stage = "prepare_undone"
+            elif stage == "prepare_undone":
+                assert module.projection_modifier(bpy.context.active_object)
+                assert bpy.ops.ed.redo() == {'FINISHED'}
+                stage = "prepare_redone"
+            elif stage == "prepare_redone":
+                assert not module.projection_modifier(bpy.context.active_object)
+                assert module.prepared_projection(bpy.context.active_object)
+                assert bpy.ops.ed.undo() == {'FINISHED'}
+                stage = "export_ready"
+            elif stage == "export_ready":
+                assert module.projection_modifier(bpy.context.active_object)
+                trace.append("prepare the intact mesh for fracture, undo and redo")
                 assert bpy.ops.object.export_plate_uv_texture('INVOKE_DEFAULT',
                     filepath=str(work / "ui-bake.png"), width=32, height=32) == {'RUNNING_MODAL'}
                 stage = "export_dialog"

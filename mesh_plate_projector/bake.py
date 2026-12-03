@@ -12,7 +12,7 @@ import numpy as np
 from bpy.props import BoolProperty, EnumProperty, IntProperty, StringProperty
 from bpy_extras.io_utils import ExportHelper
 
-from .capture import projection_modifier
+from .capture import NATIVE_TAG, prepared_projection, projection_modifier
 from .shader import validate_sequence_file
 
 
@@ -68,9 +68,11 @@ def _bake_pass(context, scene, obj, target, uv_name):
     return pixels.reshape(-1, 4)
 
 
-def _projection_faces(evaluated, group):
-    plate = group.get('plate_material')
-    interior = group.get('keep_material')
+def _projection_faces(source, evaluated):
+    modifier = projection_modifier(source)
+    group = modifier.node_group if modifier else None
+    plate = group.get('plate_material') if group else prepared_projection(source)
+    interior = group.get('keep_material') if group else None
     slots = [slot.material.original if slot.material else None for slot in evaluated.material_slots]
     plate_slots = {i for i, mat in enumerate(slots) if mat and mat == plate}
     interior_slots = {i for i, mat in enumerate(slots) if mat and mat == interior}
@@ -79,12 +81,14 @@ def _projection_faces(evaluated, group):
     assigned = set(np.unique(face_slots))
     if not assigned.intersection(plate_slots):
         raise ValueError('No visible faces use the captured projection material')
-    if assigned - plate_slots - interior_slots:
+    if group and assigned - plate_slots - interior_slots:
         raise ValueError('Some faces use an unexpected material. Recapture before exporting')
+    if not group and any(i < len(slots) and slots[i] and slots[i].get(NATIVE_TAG) for i in assigned - plate_slots):
+        raise ValueError('Multiple prepared plates share this mesh. Separate their faces before exporting')
     # The evaluated image user tracks the displayed sequence/movie frame.
     # The original ID is only used above to compare material identities.
     projected_index = next(iter(assigned.intersection(plate_slots)))
-    return evaluated.material_slots[projected_index].material, assigned.intersection(interior_slots)
+    return evaluated.material_slots[projected_index].material, assigned - plate_slots
 
 
 def _remove_interior_faces(mesh, interior_slots):
@@ -109,7 +113,7 @@ def _export(context, destination, width, height, image_format):
     uv_name = uv.name
     if not evaluated.data.polygons:
         raise ValueError('The evaluated mesh has no faces to bake')
-    source_mat, interior_slots = _projection_faces(evaluated, projection_modifier(source).node_group)
+    source_mat, interior_slots = _projection_faces(source, evaluated)
     plate_node = source_mat.node_tree.nodes.get('Plate Image') if source_mat and source_mat.use_nodes else None
     if not plate_node or not plate_node.image:
         raise ValueError('The visible material must be the captured projection')
@@ -239,7 +243,7 @@ class PLATEPROJECTOR_OT_export_uv_texture(bpy.types.Operator, ExportHelper):
     def poll(cls, context):
         obj = context.active_object
         return (context.mode == 'OBJECT' and obj is not None and obj.type == 'MESH'
-                and projection_modifier(obj) is not None)
+                and (projection_modifier(obj) is not None or prepared_projection(obj) is not None))
 
     def invoke(self, context, event):
         self.from_file_browser = True

@@ -40,7 +40,7 @@ def state():
     obj = bpy.context.active_object
     mesh = obj.data
     modifier = addon.projection_modifier(obj)
-    material = modifier.node_group['plate_material']
+    material = modifier.node_group['plate_material'] if modifier else addon.prepared_projection(obj)
     tree = material.node_tree
     return (tuple(tuple(x.name for x in group) for group in groups), scene.name,
             scene.frame_current, scene.frame_subframe, scene.render.engine, scene.cycles.samples,
@@ -166,6 +166,10 @@ class BakeTests(unittest.TestCase):
         np.testing.assert_allclose(result[16, 28], [0, 0, 0, 0], atol=.001)
         self.assertEqual([p.material_index for p in mesh.polygons], [0,1])
         self.assertEqual([m.name for m in mesh.materials], [cut.name, outside.name])
+
+        self.assertEqual(bpy.ops.object.prepare_plate_fracture(), {'FINISHED'})
+        np.testing.assert_allclose(self.read(self.export('prepared.exr')), result, atol=.007)
+        self.assertEqual(self.plane.material_slots[self.plane.data.polygons[0].material_index].material, cut)
 
     def test_default_size_png_and_hd_exr(self):
         self.capture()
