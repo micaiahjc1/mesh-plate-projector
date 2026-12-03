@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import tempfile
 
+import bmesh
 import bpy
 import numpy as np
 from bpy.props import BoolProperty, EnumProperty, IntProperty, StringProperty
@@ -67,6 +68,37 @@ def _bake_pass(context, scene, obj, target, uv_name):
     return pixels.reshape(-1, 4)
 
 
+def _projection_faces(evaluated, group):
+    plate = group.get('plate_material')
+    interior = group.get('keep_material')
+    slots = [slot.material.original if slot.material else None for slot in evaluated.material_slots]
+    plate_slots = {i for i, mat in enumerate(slots) if mat and mat == plate}
+    interior_slots = {i for i, mat in enumerate(slots) if mat and mat == interior}
+    face_slots = np.empty(len(evaluated.data.polygons), dtype=np.int32)
+    evaluated.data.polygons.foreach_get('material_index', face_slots)
+    assigned = set(np.unique(face_slots))
+    if not assigned.intersection(plate_slots):
+        raise ValueError('No visible faces use the captured projection material')
+    if assigned - plate_slots - interior_slots:
+        raise ValueError('Some faces use an unexpected material. Recapture before exporting')
+    # The evaluated image user tracks the displayed sequence/movie frame.
+    # The original ID is only used above to compare material identities.
+    projected_index = next(iter(assigned.intersection(plate_slots)))
+    return evaluated.material_slots[projected_index].material, assigned.intersection(interior_slots)
+
+
+def _remove_interior_faces(mesh, interior_slots):
+    # RBDLab cut faces may share or collapse UVs. Only the exterior is exported.
+    edit = bmesh.new()
+    try:
+        edit.from_mesh(mesh)
+        faces = [face for face in edit.faces if face.material_index in interior_slots]
+        bmesh.ops.delete(edit, geom=faces, context='FACES')
+        edit.to_mesh(mesh)
+    finally:
+        edit.free()
+
+
 def _export(context, destination, width, height, image_format):
     source = context.active_object
     graph = context.evaluated_depsgraph_get()
@@ -77,12 +109,7 @@ def _export(context, destination, width, height, image_format):
     uv_name = uv.name
     if not evaluated.data.polygons:
         raise ValueError('The evaluated mesh has no faces to bake')
-    _check_uv_coordinates(evaluated.data, uv)
-    first_face = evaluated.data.polygons[0]
-    slots = evaluated.material_slots
-    if first_face.material_index >= len(slots):
-        raise ValueError('Enable the projection material before exporting')
-    source_mat = slots[first_face.material_index].material
+    source_mat, interior_slots = _projection_faces(evaluated, projection_modifier(source).node_group)
     plate_node = source_mat.node_tree.nodes.get('Plate Image') if source_mat and source_mat.use_nodes else None
     if not plate_node or not plate_node.image:
         raise ValueError('The visible material must be the captured projection')
@@ -104,9 +131,6 @@ def _export(context, destination, width, height, image_format):
             validate_sequence_file(plate, current_file)
         elif plate.source in {'FILE', 'MOVIE'} and not plate.packed_file and not current_file.is_file():
             raise ValueError('Missing plate source file for this frame: ' + str(current_file))
-    if any(f.material_index != first_face.material_index for f in evaluated.data.polygons):
-        raise ValueError('Export requires the projection material on every evaluated face')
-
     # The copied shader retains its original image-user frame start, duration and offset.
     temp_scene = mesh = obj = material = image = None
     temporary_path = None
@@ -117,6 +141,9 @@ def _export(context, destination, width, height, image_format):
         temp_scene.cycles.device = context.scene.cycles.device
         mesh = bpy.data.meshes.new_from_object(evaluated, preserve_all_data_layers=True,
                                                 depsgraph=graph)
+        if interior_slots:
+            _remove_interior_faces(mesh, interior_slots)
+        _check_uv_coordinates(mesh, mesh.uv_layers[uv_name])
         mesh.materials.clear()
         material = source_mat.copy()
         mesh.materials.append(material)

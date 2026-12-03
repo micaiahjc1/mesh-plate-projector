@@ -17,13 +17,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("blender", help="Path to the Blender 4.2 executable")
     parser.add_argument("zip", type=Path, help="Extension ZIP to install")
-    parser.add_argument("--only", choices=("workflow", "capture", "batch", "shader", "bake", "ui"),
+    parser.add_argument("--only", choices=("workflow", "capture", "batch", "shader", "bake", "interior",
+                                           "fracture", "rigidbody", "ui"),
                         help="Run a single group")
     parser.add_argument("--ui", action="store_true", help="Also open a disposable Blender window to test panel drawing")
     parser.add_argument("--scratch", type=Path, default=Path.cwd(),
                         help="Writable parent for temporary Blender profiles and test media")
     parser.add_argument("--previous", type=Path, help="Also test upgrading an existing capture made with this older ZIP")
+    parser.add_argument("--rbdlab-addons", type=Path,
+                        help="Also test RBDLab using the local add-ons directory containing RBDLab")
+    parser.add_argument("--rbdlab-boolean", action="store_true",
+                        help="Also exercise the RBDLab Boolean Fracture workflow (requires Blender 4.3+)")
     args = parser.parse_args()
+    if args.rbdlab_addons and not (args.rbdlab_addons / "RBDLab" / "__init__.py").is_file():
+        parser.error("--rbdlab-addons must point to the directory containing the installed RBDLab package")
+    if args.rbdlab_boolean and not args.rbdlab_addons:
+        parser.error("--rbdlab-boolean needs --rbdlab-addons")
     if args.only in (None, "bake", "shader") and not shutil.which("ffmpeg"):
         parser.error("FFmpeg with H.264 and FFV1 encoding is needed to build the test movie fixtures")
     archive = args.zip.resolve()
@@ -46,6 +55,8 @@ def main():
         env.update(BLENDER_USER_RESOURCES=str(work / "profile"), MPP_FIXTURES=str(work),
                    MPP_MODULE="bl_ext.user_default.mesh_plate_projector", PYTHONIOENCODING="utf-8",
                    TEMP=str(work), TMP=str(work), TMPDIR=str(work))
+        if args.rbdlab_addons:
+            env["MPP_RBDLAB_ADDONS"] = str(args.rbdlab_addons.resolve())
         def run(label, argv, overrides=None):
             print("\n--- " + label + " ---", flush=True)
             result = subprocess.run([args.blender, *argv], cwd=str(work), env={**env, **(overrides or {})},
@@ -90,6 +101,7 @@ def main():
             "workflow": "test_workflow.py", "capture": "verify_capture.py",
             "batch": "test_batch.py",
             "shader": "test_shader.py", "bake": "test_bake.py",
+            "interior": "test_cut_material.py", "fracture": "test_fracture.py", "rigidbody": "test_rigid_body.py",
         }
         for name, script in groups.items():
             if args.only and args.only != name:
@@ -103,6 +115,9 @@ def main():
                 run("Save unbaked collection projection", live_batch)
                 run("Reopen and render two live footage frames", live_batch,
                     {"BLENDER_USER_RESOURCES": str(work / "clean-profile"), "MPP_STAGE": "reopen"})
+            if name == "fracture" and args.rbdlab_boolean:
+                run("RBDLab Boolean Fracture", [*base, "--python-exit-code", "1", "--python",
+                    str(HERE / "test_rbdlab_boolean.py")])
         if args.ui or args.only == "ui":
             output = run("Blender sidebar redraw", ["-t", "2", "--factory-startup", "-noaudio", "--enable-event-simulate",
                 "--window-geometry", "20", "20", "880", "650", "--python-exit-code", "1",

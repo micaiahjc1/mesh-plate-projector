@@ -173,6 +173,24 @@ def remove_unused_attribute(obj, name):
         obj.data.attributes.remove(attr)
 
 
+def interior_faces(evaluated, material):
+    override_slots = {}
+    matching_slots = []
+    for i, slot in enumerate(evaluated.material_slots):
+        matches = slot.material is not None and slot.material.original == material
+        if matches:
+            matching_slots.append(i)
+        if slot.link == 'OBJECT':
+            override_slots[i] = matches
+    faces = evaluated.data.polygons
+    protected = 0
+    if matching_slots:
+        indices = np.empty(len(faces), dtype=np.int32)
+        faces.foreach_get("material_index", indices)
+        protected = int(np.count_nonzero(np.isin(indices, matching_slots)))
+    return override_slots, (protected, len(faces))
+
+
 def install_projection(context, obj, settings, camera):
     attr_name = "plate_" + uuid4().hex
     original = editable_mesh(obj)
@@ -191,7 +209,14 @@ def install_projection(context, obj, settings, camera):
         material = bpy.data.materials.new(obj.name + " · Projected Plate")
         build_material(material, attr_name, camera.data.type, settings, context.scene.frame_current)
         group = bpy.data.node_groups.new(obj.name + " · Plate Material", 'GeometryNodeTree')
-        build_material_modifier(group, material)
+        keep = settings.keep_material
+        override_slots = {}
+        coverage = (0, 0)
+        if keep:
+            evaluated = obj.evaluated_get(context.evaluated_depsgraph_get())
+            override_slots, coverage = interior_faces(evaluated, keep)
+            group["keep_material"] = keep
+        build_material_modifier(group, material, keep, override_slots)
         group[TAG] = attr_name
         group["plate_material"] = material
         group["source_camera"] = camera.name
@@ -227,6 +252,7 @@ def install_projection(context, obj, settings, camera):
         remove_unused_attribute(obj, old_group[TAG])
         release_group(old_group)
     obj.data.update()
+    return coverage
 
 
 def check_instances(obj, evaluated, graph):
@@ -344,7 +370,7 @@ def capture_copies(context, sources, settings, cam, failures):
             destination.objects.link(obj)
             if getattr(context.space_data, "local_view", None):
                 obj.local_view_set(context.space_data, True)
-            install_projection(context, obj, settings, cam)
+            coverage = install_projection(context, obj, settings, cam)
         except Exception as error:
             mesh = obj.data
             bpy.data.objects.remove(obj, do_unlink=True)
@@ -352,7 +378,7 @@ def capture_copies(context, sources, settings, cam, failures):
                 bpy.data.meshes.remove(mesh)
             failures.append((source.name, str(error)))
         else:
-            successful.append((source, obj))
+            successful.append((source, obj, coverage))
     if output is not None and not successful:
         bpy.data.collections.remove(output)
     if successful:
@@ -360,15 +386,15 @@ def capture_copies(context, sources, settings, cam, failures):
         active_copy = successful[0][1]
         for selected in list(context.selected_objects):
             selected.select_set(False)
-        for source, obj in successful:
+        for source, obj, _coverage in successful:
             obj.select_set(True)
             if source == active_source:
                 active_copy = obj
         context.view_layer.objects.active = active_copy
-    return len(successful)
+    return [coverage for _, _, coverage in successful]
 
 
-def report_result(operator, completed, success_message, failures):
+def report_result(operator, completed, success_message, failures, warning=False):
     if not completed and not failures:
         operator.report({'ERROR'}, "No eligible target meshes")
         return {'CANCELLED'}
@@ -379,7 +405,7 @@ def report_result(operator, completed, success_message, failures):
             return {'CANCELLED'}
         operator.report({'WARNING'}, f"{success_message}. Skipped {len(failures)}.\n{details}")
     else:
-        operator.report({'INFO'}, success_message)
+        operator.report({'WARNING'} if warning else {'INFO'}, success_message)
     return {'FINISHED'}
 
 
@@ -424,21 +450,31 @@ class PLATEPROJECTOR_OT_capture(bpy.types.Operator):
         sources = projection_targets(context)
         failures = []
         if self.as_copy:
-            completed = capture_copies(context, sources, settings, cam, failures)
+            captures = capture_copies(context, sources, settings, cam, failures)
         else:
-            completed = 0
+            captures = []
             for obj in sources:
                 try:
                     validate_render_stack(obj, s.render)
                     graph = context.evaluated_depsgraph_get()
                     check_instances(obj, obj.evaluated_get(graph), graph)
-                    install_projection(context, obj, settings, cam)
-                    completed += 1
+                    captures.append(install_projection(context, obj, settings, cam))
                 except Exception as error:
                     failures.append((obj.name, str(error)))
+        completed = len(captures)
         noun = "mesh" if completed == 1 else "meshes"
         message = f"Captured {cam.name} on {completed} {noun} at frame {s.frame_current}"
-        return report_result(self, completed, message, failures)
+        warning = False
+        if completed and settings.keep_material:
+            protected = sum(count for count, _ in captures)
+            faces = sum(count for _, count in captures)
+            message += f". Kept {protected} of {faces} faces with '{settings.keep_material.name}'"
+            warning = protected == 0 or protected == faces
+            if protected == 0:
+                message += ". Choose the material assigned to the fracture cuts, then recapture"
+            elif protected == faces:
+                message += ". All faces are protected. Assign a separate exterior material, then recapture"
+        return report_result(self, completed, message, failures, warning)
 
 
 class PLATEPROJECTOR_OT_remove(bpy.types.Operator):

@@ -14,6 +14,19 @@ For a set extension, you can target the floor, wall, and roof together. Each rec
 
 The capture uses the full scene render frame, including lens shift and pixel aspect. Match the render framing to the plate. Camera background-image offsets, crops, tracking lens distortion, and compositing transforms belong to the plate preparation stage. Use a perspective or orthographic camera and an image matching that camera. Any surfaces along a projector ray can receive the same pixels, including hidden faces.
 
+## Fracture and simulate with RBDLab
+
+1. Match the projection camera to the intact wall at the reference frame. If the wall already has a Mesh Plate Projector capture, use **Remove Projection** on the source. This restores the original material assignments that RBDLab uses to distinguish the outside of the wall from new cut faces.
+2. Fracture the solid in RBDLab, apply the fracture, then add rigid bodies to the resulting chunks. Return to the assembled reference frame before running the simulation. If your pipeline uses separate render geometry, target the meshes that will actually render.
+3. In **Projection**, set **Targets** to **Collections** and add the RBDLab chunk collection. Set **Keep Interior Material** to the material actually assigned to the cut faces. For separate fracture sets that use different interior materials, capture each set with its own material.
+4. Click **Capture on Meshes** on the assembled chunks, then play or bake the rigid-body simulation. This keeps the physics and constraints on the original chunk objects. Each piece carries its own portion of the camera plate, and exposed cuts show the preserved material. A rigid-body cache and a UV texture bake serve different purposes. The projection requires no UV bake.
+
+If an earlier fracture already assigned the interior material to every face, restore the intact source, remove its projection and repeat the fracture. Recapturing can restore coordinates, but exterior faces must still be distinguishable by material. Refracturing, remeshing, or regenerating render proxies after capture can replace that geometry. Capture the final assembled chunks again after those operations.
+
+**Keep Interior Material** is optional. Leaving it empty projects onto every face. If you change an object-linked material slot override after capture, recapture that object. For UV export, the protected faces keep their own material. Only the projected exterior islands are written to the plate texture.
+
+RBDLab manages fractured chunks through its target collection. [RBDLab target collections](https://sites.google.com/view/rbdlab-user-guide-en/user-interface/target-collection)
+
 ## Movies and sequences
 
 **Play** plays the plate with fixed mesh coordinates. It holds the chosen first frame before playback starts and holds the last frame after playback ends. **Hold Frame** locks the source frame visible at capture. **Start on Timeline** is the scene frame where **First Source Frame** appears. For example, timeline start 1001 and first source frame 1 place source frame 10 at scene frame 1010. For an image sequence, select an existing Blender sequence image and enter its total number of source frames. An individual file opened with the folder button loads as a still or movie.

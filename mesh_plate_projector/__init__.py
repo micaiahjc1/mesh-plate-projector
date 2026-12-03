@@ -41,6 +41,10 @@ class PLATEPROJECTOR_Settings(bpy.types.PropertyGroup):
         poll=lambda self, obj: obj.type == 'CAMERA',
         description="Camera to capture; leave empty to use the active scene camera")
     image: PointerProperty(name="Plate", type=bpy.types.Image)
+    keep_material: PointerProperty(
+        name="Keep Interior Material", type=bpy.types.Material,
+        description="Choose the material assigned to cut faces after applying the fracture. "
+                    "These faces keep their original shading. Leave empty to project on all faces")
     playback: EnumProperty(
         name="Footage",
         items=[
@@ -159,6 +163,7 @@ class PLATEPROJECTOR_PT_panel(bpy.types.Panel):
             if abs((image.size[0] / image.size[1]) / aspect - 1) > 0.005:
                 layout.label(text="Plate will fit the full render frame", icon='INFO')
         layout.separator()
+        layout.prop(settings, "keep_material")
         layout.prop(settings, "target_mode")
         if settings.target_mode == 'COLLECTIONS':
             for index, entry in enumerate(settings.target_collections):

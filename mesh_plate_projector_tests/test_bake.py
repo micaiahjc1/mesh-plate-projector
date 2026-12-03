@@ -74,7 +74,7 @@ class BakeTests(unittest.TestCase):
         self.addCleanup(self.release_images)
         self.folder = Path(self.tmp.name)
         self.scene = bpy.context.scene
-        for key in ('playback', 'start_frame', 'first_source_frame', 'sequence_length'):
+        for key in ('playback', 'start_frame', 'first_source_frame', 'sequence_length', 'keep_material'):
             self.scene.plate_projector.property_unset(key)
         self.scene.frame_set(1)
         self.scene.render.resolution_x = self.scene.render.resolution_y = 64
@@ -143,6 +143,29 @@ class BakeTests(unittest.TestCase):
                 linear = np.array([((v / 255 + .055) / 1.055) ** 2.4 for v in (188, 137, 99)])
                 np.testing.assert_allclose(buf[16,16], [*(linear * (128 / 255)), 128 / 255], atol=.006)
                 np.testing.assert_allclose(buf[2,2], [0,0,0,0], atol=.001)
+
+    def test_exterior_only_uv_bake_leaves_cut_material_and_projected_texels_intact(self):
+        mesh = self.plane.data
+        mesh.clear_geometry()
+        mesh.from_pydata([(-1,-1,0),(0,-1,0),(0,1,0),(-1,1,0),(1,-1,0),(1,1,0)],
+                         [], [(1,4,5,2), (0,1,2,3)])
+        cut = bpy.data.materials.new("Interior")
+        outside = bpy.data.materials.new("Exterior")
+        mesh.materials.append(cut)
+        mesh.materials.append(outside)
+        mesh.polygons[1].material_index = 1
+        uv = mesh.uv_layers.active or mesh.uv_layers.new()
+        # The first face is interior with a collapsed UV in the exterior island.
+        for i, xy in enumerate([(.25,.5)] * 4 + [(0,0),(.5,0),(.5,1),(0,1)]):
+            uv.uv[i].vector = xy
+        mesh.update()
+        self.scene.plate_projector.keep_material = cut
+        self.capture()
+        result = self.read(self.export('exterior.exr'))
+        np.testing.assert_allclose(result[16, 8], [.2524, .1255, .0627, 128/255], atol=.007)
+        np.testing.assert_allclose(result[16, 28], [0, 0, 0, 0], atol=.001)
+        self.assertEqual([p.material_index for p in mesh.polygons], [0,1])
+        self.assertEqual([m.name for m in mesh.materials], [cut.name, outside.name])
 
     def test_default_size_png_and_hd_exr(self):
         self.capture()

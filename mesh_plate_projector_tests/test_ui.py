@@ -14,11 +14,11 @@ work = Path(os.environ["MPP_FIXTURES"])
 panel = module.PLATEPROJECTOR_PT_panel
 observed = set()
 batch_draws = set()
-started = time.monotonic()
 stage = "empty"
 trace = []
 tab_attempt = 0
 last_stage = None
+stage_started = None
 
 
 def observe_after_draw(self, context):
@@ -37,18 +37,19 @@ panel.append(observe_after_draw)
 
 
 def tick():
-    global stage, tab_attempt, last_stage
+    global stage, tab_attempt, last_stage, stage_started
     try:
         if stage != last_stage:
             print("UI stage", stage, flush=True)
             last_stage = stage
-        if time.monotonic() - started > 35:
+            stage_started = time.monotonic()
+        if time.monotonic() - stage_started > 35:
             raise RuntimeError(f"Sidebar timed out at {stage} with observed states {observed}")
         windows = bpy.context.window_manager.windows
         if stage in {"open_dialog", "export_dialog"}:
             for dialog in windows:
                 file_area = next((a for a in dialog.screen.areas if a.type == 'FILE_BROWSER'), None)
-                if not file_area or file_area.spaces.active.params is None:
+                if not file_area or file_area.spaces.active.params is None or not file_area.spaces.active.active_operator:
                     continue
                 file_region = next(r for r in file_area.regions if r.type == 'WINDOW')
                 with bpy.context.temp_override(window=dialog, area=file_area, region=file_region):
@@ -133,6 +134,10 @@ def tick():
                 second = cube.copy()
                 second.name = "Second panel mesh"
                 second.location.x += 1.5
+                cut = bpy.data.materials.new("UI cut material")
+                settings.keep_material = cut
+                cube.data.materials.append(cut)
+                cube.data.polygons[0].material_index = len(cube.data.materials) - 1
                 for name, obj in [("UI Set A", cube), ("UI Set B", second)]:
                     collection = bpy.data.collections.new(name)
                     scene.collection.children.link(collection)
@@ -155,6 +160,8 @@ def tick():
             elif stage == "batch_redone":
                 targets = module.projection_targets(bpy.context)
                 assert len(targets) == 2 and all(module.projection_modifier(o) for o in targets)
+                cut = bpy.context.scene.plate_projector.keep_material
+                assert cut and all(module.projection_modifier(o).node_group["keep_material"] == cut for o in targets)
                 trace.append("selected meshes, both captures undone and redone in one step")
                 settings = bpy.context.scene.plate_projector
                 settings.target_mode = 'COLLECTIONS'

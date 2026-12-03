@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 
 import addon_utils
@@ -179,6 +180,51 @@ class BatchProjection(unittest.TestCase):
         self.assertEqual(bpy.context.active_object, self.camera)
         self.assertEqual(bpy.ops.object.remove_plate_projection(), {'FINISHED'})
         self.assertFalse(any(self.projected(o) for o in (a, b)))
+
+    def test_256_rigid_chunks_keep_cut_faces_and_physics(self):
+        wall = self.collection("Wall chunks")
+        exterior = bpy.data.materials.new("Facade")
+        interior = bpy.data.materials.new("Cut concrete")
+        bpy.ops.mesh.primitive_cube_add(size=.18)
+        first = bpy.context.object
+        self.scene.collection.objects.unlink(first)
+        source = first.data
+        source.materials.append(exterior)
+        source.materials.append(interior)
+        for polygon in source.polygons:
+            polygon.material_index = int(polygon.normal.z < .9)
+        shards = []
+        for i in range(256):
+            shard = first if i == 0 else bpy.data.objects.new(f"Chunk {i}", source)
+            wall.objects.link(shard)
+            shard.location = (((i % 16) - 7.5) * .19, ((i // 16) - 7.5) * .19, -6)
+            shards.append(shard)
+        self.select(shards, first)
+        self.assertEqual(bpy.ops.rigidbody.objects_add(type='ACTIVE'), {'FINISHED'})
+        for shard in shards:
+            shard.rigid_body.collision_shape = 'BOX'
+        self.use_collections(wall)
+        self.settings.keep_material = interior
+        before = len(bpy.data.materials), len(bpy.data.node_groups)
+        start = time.monotonic()
+        self.capture()
+        elapsed = time.monotonic() - start
+        graph = bpy.context.evaluated_depsgraph_get()
+        for shard in shards:
+            self.assert_pinned(shard)
+            evaluated = shard.evaluated_get(graph)
+            materials = [evaluated.material_slots[p.material_index].material.original
+                         for p in evaluated.data.polygons]
+            self.assertEqual(materials.count(interior), 5)
+            self.assertIn(self.projected(shard).node_group["plate_material"], materials)
+        for frame in range(2, 17):
+            self.scene.frame_set(frame)
+        graph = bpy.context.evaluated_depsgraph_get()
+        self.assertTrue(all(s.evaluated_get(graph).matrix_world.translation.z < -6.5 for s in shards))
+        self.assertEqual(bpy.ops.object.remove_plate_projection(), {'FINISHED'})
+        self.assertEqual((len(bpy.data.materials), len(bpy.data.node_groups)), before)
+        self.assertTrue(all(not self.projected(s) and s.rigid_body.type == 'ACTIVE' for s in shards))
+        print(f"Verified 256 simulated box shards, 2048 projected vertices and 1280 preserved cut faces. Capture took {elapsed:.2f} seconds.")
 
     def test_collection_visibility_and_mesh_filter(self):
         root = self.collection("Set")

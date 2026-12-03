@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "mesh_plate_projector"
-version = "1.1.1"
+version = "1.2.0"
 name = "Mesh Plate Projector"
 tagline = "Pin a camera plate to mesh faces with accurate perspective"
 maintainer = "Mesh Plate Projector contributors"

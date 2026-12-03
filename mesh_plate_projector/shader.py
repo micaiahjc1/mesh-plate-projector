@@ -136,7 +136,7 @@ def build_material(material, attr_name, camera_type, settings, frame):
     tree.nodes.active = tex
 
 
-def build_material_modifier(group, material):
+def build_material_modifier(group, material, keep_material=None, override_slots=None):
     # A modifier leaves original material slots and per-face assignments intact.
     group.interface.new_socket(name="Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')
     group.interface.new_socket(name="Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
@@ -144,6 +144,41 @@ def build_material_modifier(group, material):
     source.location = (-200, 0)
     assign = group.nodes.new('GeometryNodeSetMaterial')
     assign.inputs['Material'].default_value = material
+    if keep_material:
+        match = group.nodes.new('GeometryNodeMaterialSelection')
+        match.label = "Interior material"
+        match.inputs['Material'].default_value = keep_material
+        # Material Selection reads mesh slots. Blender resolves object-linked
+        # material overrides separately, so account for those slot indices.
+        x = -410 - 190 * len(override_slots or {})
+        match.location = (x, -160)
+        keep = match.outputs['Selection']
+        if override_slots:
+            slot_index = group.nodes.new('GeometryNodeInputMaterialIndex')
+            slot_index.location = (x - 190, -450)
+            for i, is_interior in override_slots.items():
+                compare = group.nodes.new('FunctionNodeCompare')
+                compare.data_type = 'INT'
+                compare.operation = 'EQUAL'
+                compare.location = (x, -380)
+                a, b = (socket for socket in compare.inputs if socket.enabled)
+                group.links.new(slot_index.outputs['Material Index'], a)
+                b.default_value = i
+                x += 190
+                switch = group.nodes.new('GeometryNodeSwitch')
+                switch.input_type = 'BOOLEAN'
+                switch.label = f"Object material slot {i + 1}"
+                switch.location = (x, -160)
+                group.links.new(compare.outputs[0], switch.inputs['Switch'])
+                group.links.new(keep, switch.inputs['False'])
+                switch.inputs['True'].default_value = is_interior
+                keep = switch.outputs[0]
+        exterior = group.nodes.new('FunctionNodeBooleanMath')
+        exterior.operation = 'NOT'
+        exterior.label = "Project exterior faces"
+        exterior.location = (-210, -160)
+        group.links.new(keep, exterior.inputs[0])
+        group.links.new(exterior.outputs[0], assign.inputs['Selection'])
     result = group.nodes.new('NodeGroupOutput')
     result.location = (220, 0)
     group.links.new(source.outputs['Geometry'], assign.inputs['Geometry'])
