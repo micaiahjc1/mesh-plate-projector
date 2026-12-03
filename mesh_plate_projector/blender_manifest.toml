@@ -1,0 +1,16 @@
+schema_version = "1.0.0"
+id = "mesh_plate_projector"
+version = "1.1.1"
+name = "Mesh Plate Projector"
+tagline = "Pin a camera plate to mesh faces with accurate perspective"
+maintainer = "Mesh Plate Projector contributors"
+type = "add-on"
+tags = ["3D View", "Mesh", "Material"]
+blender_version_min = "4.2.0"
+license = ["SPDX:GPL-3.0-or-later"]
+
+[permissions]
+files = "Open local plate images or movies and export a baked UV texture"
+
+[build]
+paths_exclude_pattern = ["__pycache__/", "*.pyc", "*.zip", ".*"]
