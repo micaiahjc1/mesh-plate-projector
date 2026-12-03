@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 from hashlib import blake2s
+from pathlib import Path
 from uuid import uuid4
 
 import bpy
 import numpy as np
 
-from .shader import build_material, build_material_modifier, validate_sequence_frame
+from .shader import build_material, build_material_modifier, validate_plate_file, validate_sequence_frame
 from .targets import OUTPUT_COLLECTION_TAG, projection_targets
 
 
@@ -111,8 +112,11 @@ def capture_attribute(context, obj, camera, attr_name):
         expected = projected_points(visible_mesh, evaluated.matrix_world, cam, context.scene, graph)
         if not np.isfinite(expected).all():
             raise ValueError("The camera or mesh produced invalid projection coordinates")
-        if np.max(expected[:, 2]) <= 0:
-            raise ValueError("All faces are behind the projection camera")
+        if np.min(expected[:, 2]) <= 0:
+            corners = np.empty(len(visible_mesh.loops), dtype=np.int32)
+            visible_mesh.loops.foreach_get("vertex_index", corners)
+            if not np.any(expected[corners, 2] > 0):
+                raise ValueError("All faces are behind the projection camera")
         index_layer = visible_mesh.attributes.get(index_name)
         values = None
         if index_layer and len(index_layer.data) == count and len(expected) == count:
@@ -166,16 +170,6 @@ def restore_mesh(obj, original):
             bpy.data.meshes.remove(private)
 
 
-def remove_unused_attribute(obj, name):
-    # Duplicated modifiers on one object can still refer to the same capture.
-    if any(m.type == 'NODES' and m.node_group and m.node_group.get(TAG) == name
-           for m in obj.modifiers):
-        return
-    attr = obj.data.attributes.get(name)
-    if attr is not None:
-        obj.data.attributes.remove(attr)
-
-
 def interior_faces(evaluated, material):
     override_slots = {}
     matching_slots = []
@@ -188,22 +182,29 @@ def interior_faces(evaluated, material):
     faces = evaluated.data.polygons
     protected = 0
     if matching_slots:
-        indices = np.empty(len(faces), dtype=np.int32)
-        faces.foreach_get("material_index", indices)
-        protected = int(np.count_nonzero(np.isin(indices, matching_slots)))
+        protected = int(np.count_nonzero(np.isin(face_indices(evaluated.data), matching_slots)))
     return override_slots, (protected, len(faces))
 
 
+def prepared_face_counts(obj):
+    result = {}
+    if not obj or obj.type != 'MESH':
+        return result
+    counts = None
+    for index, slot in enumerate(obj.material_slots):
+        mat = slot.material
+        name = mat.get(NATIVE_TAG) if mat else None
+        layer = obj.data.attributes.get(name) if isinstance(name, str) and name else None
+        if layer and layer.domain == 'CORNER' and layer.data_type == 'FLOAT_VECTOR':
+            if counts is None:
+                counts = np.bincount(face_indices(obj.data), minlength=len(obj.material_slots))
+            if counts[index]:
+                result[mat] = result.get(mat, 0) + int(counts[index])
+    return result
+
+
 def prepared_projection(obj):
-    if obj and obj.type == 'MESH':
-        for slot in obj.material_slots:
-            mat = slot.material
-            if mat:
-                name = mat.get(NATIVE_TAG)
-                layer = obj.data.attributes.get(name) if isinstance(name, str) and name else None
-                if layer and layer.domain == 'CORNER' and layer.data_type == 'FLOAT_VECTOR':
-                    return mat
-    return None
+    return next(iter(prepared_face_counts(obj)), None)
 
 
 def can_remove_prepared(obj):
@@ -218,7 +219,7 @@ def can_remove_prepared(obj):
     name = state.get("indices")
     layer = mesh.attributes.get(name) if isinstance(name, str) and name else None
     slots = state.get("slots")
-    if (not isinstance(slot, int) or slot < 0 or slot + 1 != len(mesh.materials)
+    if (not isinstance(slot, int) or not 0 <= slot < len(mesh.materials)
             or not isinstance(material, bpy.types.Material) or mesh.materials[slot] != material
             or not layer or layer.domain != 'FACE' or layer.data_type != 'INT'
             or not hasattr(slots, "get") or not isinstance(state.get("topology"), str)
@@ -233,8 +234,9 @@ def can_remove_prepared(obj):
                 return False
             if key == "filled_data" and mesh.materials[int(index)] != slots.get(index):
                 return False
-    return (state.get("links") == "".join(s.link[0] for s in obj.material_slots)
-            and all(slots.get(str(i)) == s.material for i, s in enumerate(obj.material_slots)))
+    original_slots = list(obj.material_slots)[:slot + 1]
+    return (state.get("links") == "".join(s.link[0] for s in original_slots)
+            and all(slots.get(str(i)) == s.material for i, s in enumerate(original_slots)))
 
 
 def face_indices(mesh):
@@ -269,10 +271,7 @@ def face_mask(obj, material):
     return np.isin(face_indices(obj.data), slots)
 
 
-def prepare_fracture(context, obj, settings, camera):
-    old = projection_modifier(obj)
-    if not old and prepared_projection(obj):
-        return
+def prepare_fracture(context, obj, settings, camera, old):
     if obj.data.get(NATIVE_STATE):
         raise ValueError("Remove the existing projections from the intact mesh before preparing another capture")
     if sum(mod.type == 'NODES' and mod.node_group is not None and TAG in mod.node_group
@@ -280,9 +279,15 @@ def prepare_fracture(context, obj, settings, camera):
         raise ValueError("Keep one projection modifier on the intact mesh before preparing it")
     validate_render_stack(obj, context.scene.render)
     graph = context.evaluated_depsgraph_get()
-    check_instances(obj, obj.evaluated_get(graph), graph)
-    if not old:
-        validate_capture_source(context.scene, settings, camera)
+    evaluated = obj.evaluated_get(graph)
+    check_instances(obj, evaluated, graph)
+    # Native slots sit before the modifier stack. A material selection can
+    # move faces when the native material replaces their original assignment.
+    check_shape = any(m != old and m.show_viewport and m.type not in DATA_ONLY_MODIFIERS for m in obj.modifiers)
+    if check_shape:
+        shape = np.empty(3 * len(evaluated.data.vertices), dtype=np.float32)
+        evaluated.data.vertices.foreach_get("co", shape)
+        topology = topology_signature(evaluated.data)
 
     original = editable_mesh(obj)
     mesh = obj.data
@@ -361,6 +366,13 @@ def prepare_fracture(context, obj, settings, camera):
             raise ValueError("Apply the geometry modifiers or use an evaluated copy before preparing this mesh")
         actual = np.empty_like(expected)
         current.data.foreach_get("vector", actual)
+        if check_shape:
+            final = np.empty(3 * len(evaluated.data.vertices), dtype=np.float32)
+            evaluated.data.vertices.foreach_get("co", final)
+            if (final.shape != shape.shape or not np.allclose(final, shape, rtol=1e-7, atol=1e-7)
+                    or topology_signature(evaluated.data) != topology):
+                raise ValueError("The modifier stack changes the wall's shape when its material changes. "
+                                 "Apply the geometry modifiers or use an evaluated copy")
         if (not np.allclose(actual, expected, rtol=2e-5, atol=2e-6)
                 or not np.array_equal(face_mask(evaluated, material), ~protected)
                 or (keep and not np.array_equal(face_mask(evaluated, keep), protected))):
@@ -404,7 +416,7 @@ def prepare_fracture(context, obj, settings, camera):
 
     if old:
         obj.modifiers.remove(old)
-    remove_unused_attribute(obj, source_name)
+    discard_unused_coordinates(obj, {source_name})
     release_group(group)
     mesh.update()
 
@@ -419,15 +431,23 @@ def remove_prepared(obj):
     layer = mesh.attributes[state["indices"]]
     indices = np.empty(len(layer.data), dtype=np.int32)
     layer.data.foreach_get("value", indices)
-    if state["slot"]:
-        # Preserve any faces the artist manually reassigned since preparation.
-        current = face_indices(mesh)
-        projected = face_mask(obj, material)
-        current[projected] = indices[projected]
-        mesh.materials.pop(index=state["slot"])
-        mesh.polygons.foreach_set("material_index", current)
-    else:
+    slot = state["slot"]
+    current = face_indices(mesh)
+    projected = current == slot
+    if not slot and len(mesh.materials) == 1:
         mesh.materials.clear()
+    elif not slot and np.any(projected):
+        # Retain unshaded faces when a formerly slotless wall gained a
+        # material. An empty slot keeps those faces separate from artist paint.
+        mesh.materials[0] = None
+    else:
+        current[current > slot] -= 1
+        current[projected] = indices[projected]
+        active = obj.active_material_index
+        mesh.materials.pop(index=slot)
+        if active > slot:
+            obj.active_material_index = active - 1
+        mesh.polygons.foreach_set("material_index", current)
     for index in state["filled"].split(","):
         if index and int(index) < len(obj.material_slots) and obj.material_slots[int(index)].material == material:
             obj.material_slots[int(index)].material = None
@@ -439,9 +459,7 @@ def remove_prepared(obj):
         if material_index:
             mesh.attributes.remove(material_index)
     mesh.attributes.remove(mesh.attributes[state["indices"]])
-    coordinates = mesh.attributes.get(material[NATIVE_TAG])
-    if coordinates is not None:
-        mesh.attributes.remove(coordinates)
+    discard_unused_coordinates(obj, {material[NATIVE_TAG]})
     del mesh[NATIVE_STATE]
     if not material.users:
         bpy.data.materials.remove(material)
@@ -506,7 +524,7 @@ def install_projection(context, obj, settings, camera):
         raise
 
     if old_group:
-        remove_unused_attribute(obj, old_group[TAG])
+        discard_unused_coordinates(obj, {old_group[TAG]})
         release_group(old_group)
     obj.data.update()
     return coverage
@@ -520,10 +538,22 @@ def check_instances(obj, evaluated, graph):
             raise ValueError("Add Realize Instances before the Geometry Nodes output, then capture again")
 
 
-def discard_unused_snapshot_coordinates(mesh, names):
-    # The snapshot has no source modifiers. Keep a former capture only if a
-    # surviving material still reads it, including through a shader node group.
-    pending = [mat.node_tree for mat in mesh.materials if mat and mat.use_nodes]
+def discard_unused_coordinates(obj, names):
+    # A surviving shader or geometry modifier can still use these coordinates.
+    materials = set(obj.data.materials)
+    materials.update(slot.material for slot in obj.material_slots)
+    pending = []
+    for mod in obj.modifiers:
+        if mod.type != 'NODES' or not mod.node_group:
+            continue
+        names.discard(mod.node_group.get(TAG))
+        pending.append(mod.node_group)
+        for key, value in mod.items():
+            if isinstance(value, bpy.types.Material):
+                materials.add(value)
+            elif key.endswith("_attribute_name") and isinstance(value, str):
+                names.discard(value)
+    pending.extend(mat.node_tree for mat in materials if mat and mat.use_nodes)
     seen = set()
     while names and pending:
         tree = pending.pop()
@@ -537,10 +567,19 @@ def discard_unused_snapshot_coordinates(mesh, names):
                 names.discard(node.attribute_name)
             elif node.type == 'GROUP' and node.node_tree:
                 pending.append(node.node_tree)
+            elif node.bl_idname == 'GeometryNodeInputNamedAttribute':
+                name = node.inputs['Name']
+                if name.is_linked:
+                    return  # The geometry graph computes the attribute name.
+                names.discard(name.default_value)
+            if tree.bl_idname == 'GeometryNodeTree':
+                for socket in node.inputs:
+                    if socket.type == 'MATERIAL' and socket.default_value and socket.default_value.use_nodes:
+                        pending.append(socket.default_value.node_tree)
     for name in names:
-        attr = mesh.attributes.get(name)
+        attr = obj.data.attributes.get(name)
         if attr is not None:
-            mesh.attributes.remove(attr)
+            obj.data.attributes.remove(attr)
 
 
 def snapshot(context, obj):
@@ -575,9 +614,8 @@ def snapshot(context, obj):
         finally:
             for mod in suspended:
                 mod.show_viewport = True
-        discard_unused_snapshot_coordinates(mesh, coordinates)
-
         copy = bpy.data.objects.new(obj.name + " · Plate", mesh)
+        discard_unused_coordinates(copy, coordinates)
         copy.matrix_world = transform
         # An unparented object stores translation, rotation and scale. Preserve
         # inherited shear by putting the residual into its vertices.
@@ -676,6 +714,8 @@ def validate_capture_source(scene, settings, camera):
         raise ValueError("Choose a still image, movie or loaded image sequence")
     if image.source == 'SEQUENCE':
         validate_sequence_frame(settings, scene.frame_current)
+    elif image.source in {'FILE', 'MOVIE'} and image.filepath:
+        validate_plate_file(image, Path(bpy.path.abspath(image.filepath, library=image.library)))
     elif 0 in image.size:
         raise ValueError("The plate has no readable pixels. Check its file path")
 
@@ -695,14 +735,30 @@ class PLATEPROJECTOR_OT_prepare_fracture(bpy.types.Operator):
         camera = settings.camera or context.scene.camera
         completed = 0
         failures = []
-        for obj in projection_targets(context):
+        targets = [(obj, projection_modifier(obj), prepared_face_counts(obj)) for obj in projection_targets(context)]
+        source_error = None
+        if any(not old and not prepared for _, old, prepared in targets):
             try:
-                prepare_fracture(context, obj, settings, camera)
+                validate_capture_source(context.scene, settings, camera)
+            except (OSError, RuntimeError, ValueError) as error:
+                source_error = str(error)
+        for obj, old, prepared in targets:
+            try:
+                if old or not prepared:
+                    if source_error and not old:
+                        raise ValueError(source_error)
+                    prepare_fracture(context, obj, settings, camera, old)
                 completed += 1
             except Exception as error:
                 failures.append((obj.name, str(error)))
         noun = "mesh" if completed == 1 else "meshes"
-        return report_result(self, completed, f"Projection ready for fracture on {completed} {noun}", failures)
+        message = f"Projection ready for fracture on {completed} {noun}"
+        existing = [(obj, counts) for obj, old, counts in targets if counts and not old]
+        if existing:
+            projected = sum(sum(counts.values()) for _, counts in existing)
+            total = sum(len(obj.data.polygons) for obj, _ in existing)
+            message += f". Previously prepared meshes kept their assignments ({projected} of {total} faces projected)"
+        return report_result(self, completed, message, failures)
 
 
 class PLATEPROJECTOR_OT_capture(bpy.types.Operator):
@@ -784,7 +840,7 @@ class PLATEPROJECTOR_OT_remove(bpy.types.Operator):
                 editable_mesh(obj)
                 group = mod.node_group
                 obj.modifiers.remove(mod)
-                remove_unused_attribute(obj, group[TAG])
+                discard_unused_coordinates(obj, {group[TAG]})
                 release_group(group)
                 obj.data.update()
                 completed += 1

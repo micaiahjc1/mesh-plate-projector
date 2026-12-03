@@ -95,6 +95,43 @@ class BatchProjection(unittest.TestCase):
         self.assert_pinned(right)
         self.assertEqual(set(bpy.context.selected_objects), {left, right})
 
+    def test_hidden_active_mesh_cannot_be_changed_until_revealed(self):
+        obj = self.plane("Hidden active wall")
+        self.select([obj], obj)
+        self.capture()
+        group = self.projected(obj).node_group
+        obj.hide_set(True)
+        bpy.context.view_layer.update()
+        self.assertEqual(bpy.context.active_object, obj)
+        for op in (bpy.ops.object.capture_plate_projection, bpy.ops.object.prepare_plate_fracture,
+                   bpy.ops.object.remove_plate_projection):
+            self.assertFalse(op.poll(), op.idname())
+        self.assertEqual(self.projected(obj).node_group, group)
+        obj.hide_set(False)
+        obj.select_set(False)
+        bpy.context.view_layer.update()
+        self.assertEqual(bpy.context.active_object, obj)
+        self.assertEqual(bpy.ops.object.remove_plate_projection(), {'FINISHED'})
+        self.assertIsNone(self.projected(obj))
+
+    def test_local_collection_filter_uses_target_membership_in_current_viewport(self):
+        chosen, other = self.collection("Chosen wall"), self.collection("Other wall")
+        shared = self.plane("Shared wall", chosen)
+        other.objects.link(shared)
+        self.use_collections(chosen)
+        window = bpy.context.window
+        area = next(a for a in window.screen.areas if a.type == 'VIEW_3D')
+        region = next(r for r in area.regions if r.type == 'WINDOW')
+        with bpy.context.temp_override(window=window, area=area, region=region):
+            viewport = area.spaces.active
+            viewport.use_local_collections = True
+            self.assertEqual(bpy.ops.object.hide_collection(collection_index=2), {'FINISHED'})
+            self.assertTrue(shared.visible_get(viewport=viewport))
+            self.assertFalse(bpy.ops.object.capture_plate_projection.poll())
+            self.assertEqual(bpy.ops.object.hide_collection(collection_index=1), {'FINISHED'})
+            self.capture()
+            self.assert_pinned(shared)
+
     def test_selected_meshes_with_active_camera_and_shared_data(self):
         source = self.plane("Left", x=-1)
         other = source.copy()

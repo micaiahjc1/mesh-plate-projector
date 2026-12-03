@@ -30,6 +30,13 @@ class PreparedBoolean(Fracture):
         bpy.context.view_layer.update()
         with self.viewport_override():
             activate(self.wall)
+            # Boolean solving may move an intersection slightly away from its
+            # source face. Carry original world positions as an independent
+            # control for that solver error when testing the plate coordinates.
+            mesh = self.wall.data
+            control = mesh.attributes.new("reference_world_position", 'FLOAT_VECTOR', 'CORNER')
+            for loop, sample in zip(mesh.loops, control.data):
+                sample.vector = self.wall.matrix_world @ mesh.vertices[loop.vertex_index].co
             self.assertEqual(bpy.ops.object.prepare_plate_fracture(), {'FINISHED'})
             self.assertIsNone(self.ops.projection_modifier(self.wall))
             shell = self.wall.material_slots[self.wall.data.polygons[0].material_index].material
@@ -49,6 +56,8 @@ class PreparedBoolean(Fracture):
             interior_materials = set()
             shell_faces = cut_faces = 0
             errors = []
+            inherited_errors = []
+            geometry_offsets = []
             for obj in chunks:
                 self.assertIsNone(self.ops.projection_modifier(obj))
                 coordinates = obj.data.attributes[attribute_name]
@@ -66,11 +75,19 @@ class PreparedBoolean(Fracture):
                         for index in face.loop_indices:
                             vertex = obj.data.vertices[obj.data.loops[index].vertex_index]
                             want = world_to_camera_view(self.scene, self.proj, obj.matrix_world @ vertex.co)
+                            rest_position = obj.data.attributes["reference_world_position"].data[index].vector
+                            original = world_to_camera_view(self.scene, self.proj, rest_position)
                             u, v, w = coordinates.data[index].vector
                             errors.append(max(abs(u / w - want.x), abs(v / w - want.y)))
+                            inherited_errors.append(max(abs(u / w - original.x), abs(v / w - original.y)))
+                            geometry_offsets.append(max(abs(want.x - original.x), abs(want.y - original.y)))
             self.assertGreater(shell_faces, 0)
             self.assertGreater(cut_faces, 0)
-            self.assertLess(max(errors), 1e-5)
+            self.assertLess(max(inherited_errors), 1e-5)
+            self.assertLess(max(errors), max(1e-5, max(geometry_offsets) + 1e-6))
+            self.assertLess(max(errors) * 4096, .1, "Exterior error in pixels at 4K")
+            print(f"Boolean control: worst native position offset {max(geometry_offsets):.8f}, "
+                  f"plate vs interpolated source {max(inherited_errors):.8f}", flush=True)
             self.assertEqual(len(interior_materials), 1)
             cut = interior_materials.pop()
             self.assertIsNotNone(cut)

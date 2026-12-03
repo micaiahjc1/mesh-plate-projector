@@ -7,7 +7,7 @@ A Blender 4.2 extension for attaching stills, movies, and loaded image sequences
 1. In **Edit → Preferences → Add-ons**, open the top-right menu, choose **Install from Disk**, and select the release ZIP. Enable **Mesh Plate Projector**.
 2. In the 3D Viewport, switch to Object Mode, press **N**, and open **Projection → Mesh Plate Projector**.
 3. Choose a projector or leave it empty to use the scene camera. Choose an existing image or use the folder button to open an image or movie.
-4. Choose **Targets**. **Active Mesh** uses the active object. **Selected Meshes** uses the mesh objects in your selection. For **Collections**, click **Add Collection** once for each collection you want and choose its name. **Include Child Collections** is on by default.
+4. Choose **Targets**. **Active Mesh** uses the visible active object. **Selected Meshes** uses the visible meshes in your selection. For **Collections**, click **Add Collection** once for each collection you want and choose its name. **Include Child Collections** is on by default.
 5. Go to the frame where camera and geometry line up, then click **Capture on Mesh** or **Capture on Meshes**. Switch to Material Preview or Cycles Rendered view. Orbit or move a mesh to inspect the result.
 
 For a set extension, you can target the floor, wall, and roof together. Each receives the same camera and plate at the same frame, using its own position in the scene. They stay separate objects. Collection mode uses meshes visible in the current view layer and viewport. A mesh belonging to two chosen collections is processed once. For batch removal, use the same target choice and click **Remove … Projections**. If a mesh fails, the operation identifies it, retains the successful captures, and supports one Undo for the batch.
@@ -30,7 +30,7 @@ RBDLab manages fractured chunks through its target collection. [RBDLab target co
 
 **Play** plays the plate with fixed mesh coordinates. It holds the chosen first frame before playback starts and holds the last frame after playback ends. **Hold Frame** locks the source frame visible at capture. **Start on Timeline** is the scene frame where **First Source Frame** appears. For example, timeline start 1001 and first source frame 1 place source frame 10 at scene frame 1010. For an image sequence, select an existing Blender sequence image and enter its total number of source frames. An individual file opened with the folder button loads as a still or movie.
 
-For a numbered image sequence, capture checks the file for the frame shown at capture time. If that file is missing or unreadable, Blender reports its path and you can repair it before recapturing. Keep the remaining frames available for playback.
+Capture checks that the source file or current sequence frame can be decoded. If the file is missing or unreadable, Blender reports its path. After repairing a still or movie on disk, reopen it with the plate picker to refresh its cached pixels. The picker preserves packed images and unsaved paint. Keep the remaining sequence frames available for playback.
 
 ## Existing materials and modifiers
 

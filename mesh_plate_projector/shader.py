@@ -5,10 +5,20 @@ import re
 import bpy
 
 
-def _sequence_number(stem):
-    # Blender replaces the last ASCII digit run in the filename, preserving
-    # padding and suffixes such as the eye name in take12.1001.left.exr.
-    return re.search(r'([0-9]+)(?!.*[0-9])', stem)
+# Blender substitutes the last ASCII digit run, retaining the padding and
+# suffix of names such as take12.1001.left.exr.
+FRAME_DIGITS = re.compile(r'[0-9]+(?!.*[0-9])')
+
+
+def sequence_path(path, frame_number):
+    stem = path.stem
+    match = FRAME_DIGITS.search(stem)
+    if match:
+        digits = str(frame_number).zfill(len(match.group()))
+        stem = stem[:match.start()] + digits + stem[match.end():]
+    else:
+        stem += str(frame_number)
+    return path.with_name(stem + path.suffix)
 
 
 def _source_at_capture(settings, frame, length):
@@ -22,29 +32,26 @@ def validate_sequence_frame(settings, frame):
     image = settings.image
     source = _source_at_capture(settings, frame, settings.sequence_length)
     path = Path(bpy.path.abspath(image.filepath, library=image.library))
-    stem = path.stem
-    number = _sequence_number(stem)
-    if number:
-        digits = str(int(number.group()) + source - 1).zfill(len(number.group()))
-        stem = stem[:number.start()] + digits + stem[number.end():]
-    else:
-        stem += str(source)
-    validate_sequence_file(image, path.with_name(stem + path.suffix))
+    number = FRAME_DIGITS.search(path.stem)
+    first = int(number.group()) if number else 1
+    validate_plate_file(image, sequence_path(path, first + source - 1))
 
 
-def validate_sequence_file(image, frame_path):
+def validate_plate_file(image, frame_path):
     frame_path = frame_path.resolve()
+    if image.source != 'SEQUENCE' and image.packed_file:
+        return
     if any(Path(bpy.path.abspath(p.filepath, library=image.library)).resolve() == frame_path
            for p in image.packed_files):
         return
+    label = "plate sequence frame" if image.source == 'SEQUENCE' else "plate source file"
     if not frame_path.is_file():
-        raise ValueError(f"Missing plate sequence frame: {frame_path}")
-    # A sequence can report a zero size without an ImageUser, and a different
-    # frame can already be cached. A temporary still checks the specific file.
+        raise ValueError(f"Missing {label}: {frame_path}")
+    # Cached image dimensions can outlive the external file.
     sample = bpy.data.images.load(str(frame_path), check_existing=False)
     try:
         if not all(sample.size):
-            raise ValueError(f"Blender could not decode plate sequence frame: {frame_path}")
+            raise ValueError(f"Blender could not decode {label}: {frame_path}")
     finally:
         bpy.data.images.remove(sample)
 
@@ -62,7 +69,7 @@ def set_plate_timing(texture, settings, frame):
     # frames relative to the file the artist loaded, just like a movie.
     file_offset = 0
     if image.source == 'SEQUENCE':
-        number = _sequence_number(Path(image.filepath).stem)
+        number = FRAME_DIGITS.search(Path(bpy.path.abspath(image.filepath, library=image.library)).stem)
         if number:
             file_offset = int(number.group()) - 1
     last_timeline_frame = user.bl_rna.properties['frame_start'].hard_max

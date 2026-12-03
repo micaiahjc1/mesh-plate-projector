@@ -143,6 +143,12 @@ if stage == "reopen":
     verify_render()
 elif stage == "prepare_existing":
     prepare_existing_capture()
+elif stage == "prepare_if_available":
+    assert addon_utils.enable(MODULE)
+    if "prepare_plate_fracture" in dir(bpy.ops.object):
+        prepare_existing_capture()
+    else:
+        print("Prior release predates intact-wall captures")
 elif stage == "reopen_prepared":
     verify_render(prepared=True)
 elif stage == "restore_prepared":

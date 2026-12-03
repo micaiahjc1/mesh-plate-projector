@@ -89,6 +89,8 @@ def main():
                 previous_has_collection_targets = "targets.py" in previous_package.namelist()
             if previous_has_collection_targets:
                 run("Save prior release collection capture", live_batch)
+                run("Save an intact wall prepared by the prior release when supported", live_batch,
+                    {"MPP_STAGE": "prepare_if_available"})
         run("Install ZIP", [*base, "--command", "extension", "install-file", "-r", "user_default",
                             "--enable", str(archive)])
         installed = work / "profile" / "extensions" / "user_default" / "mesh_plate_projector"
@@ -102,6 +104,11 @@ def main():
             run("Open and update prior release capture", [*base, "--python-exit-code", "1", "--python",
                 str(HERE / "test_workflow.py")], {"MPP_STAGE": "legacy_open"})
             if previous_has_collection_targets:
+                if (work / "live-collection-fracture.blend").exists():
+                    run("Render native captures prepared by the prior release", live_batch,
+                        {"BLENDER_USER_RESOURCES": str(work / "clean-profile"), "MPP_STAGE": "reopen_prepared"})
+                    run("Restore a native capture prepared by the prior release", live_batch,
+                        {"MPP_STAGE": "restore_prepared"})
                 verify_prepared_footage()
                 run("Open and update prior release collection capture", live_batch, {"MPP_STAGE": "upgrade_open"})
         groups = {
@@ -137,6 +144,14 @@ def main():
                     print((work / "ui-error.txt").read_text())
                 raise RuntimeError("UI check failed to complete")
             print(marker.read_text())
+        if args.only is None:
+            run("Uninstall from the disposable profile",
+                [*base, "--command", "extension", "remove", "user_default.mesh_plate_projector"])
+            assert not (installed / "__init__.py").exists(), "The uninstalled extension is still present"
+            run("Render the saved native plate after uninstall", live_batch, {"MPP_STAGE": "reopen_prepared"})
+            run("Reinstall the release ZIP", [*base, "--command", "extension", "install-file",
+                "-r", "user_default", "--enable", str(archive)])
+            run("Restore the saved wall after reinstall", live_batch, {"MPP_STAGE": "restore_prepared"})
     print("\nAll requested groups passed.")
 
 

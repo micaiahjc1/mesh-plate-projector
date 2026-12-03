@@ -2,12 +2,12 @@
 
 Pin a camera image or footage to low-poly meshes in Blender. A tilted floor can be a single quad. Once captured, you can move the mesh, change the viewing camera, or delete the projector, and the image stays attached to the faces. A live projection works without a UV map or texture bake.
 
-**[Download the Blender add-on for v1.3.0](https://github.com/micaiahjc1/mesh-plate-projector/releases/download/v1.3.0/mesh_plate_projector-1.3.0.zip)** · [Release notes](https://github.com/micaiahjc1/mesh-plate-projector/releases/tag/v1.3.0)
+**[Download the Blender add-on for v1.3.1](https://github.com/micaiahjc1/mesh-plate-projector/releases/download/v1.3.1/mesh_plate_projector-1.3.1.zip)** · [Release notes](https://github.com/micaiahjc1/mesh-plate-projector/releases/tag/v1.3.1)
 
 ## Install
 
 1. In Blender 4.2, open **Edit → Preferences → Add-ons**.
-2. Open the top-right menu, choose **Install from Disk**, and select `mesh_plate_projector-1.3.0.zip`.
+2. Open the top-right menu, choose **Install from Disk**, and select `mesh_plate_projector-1.3.1.zip`.
 3. Enable **Mesh Plate Projector**. In the 3D Viewport, press **N** and open the **Projection** tab.
 
 ## Capture a set extension
@@ -39,9 +39,9 @@ For the exact workflow, before-and-after Cycles renders, and tested Blender/RBDL
 From the repository root, use Blender's extension builder to create an installable ZIP.
 
 ```sh
-blender --command extension build --source-dir ./mesh_plate_projector --output-filepath ./mesh_plate_projector-1.3.0.zip
+blender --command extension build --source-dir ./mesh_plate_projector --output-filepath ./mesh_plate_projector-1.3.1.zip
 ```
 
-The suite checks projection accuracy, playback, UV export, saved files, batch operations, fractured geometry, and baked rigid-body simulation. To run it on an installable ZIP, see the [test instructions](mesh_plate_projector_tests/README.md).
+The suite checks projection accuracy, playback, UV export, saved files, batch operations, fractured geometry, and baked rigid-body simulation. See the [1.3.1 regression results and compatibility matrix](docs/1.3.1-regression-audit.md) or the [test instructions](mesh_plate_projector_tests/README.md).
 
 Licensed under [GPL-3.0-or-later](LICENSE).

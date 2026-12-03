@@ -4,6 +4,8 @@ import os
 from pathlib import Path
 import sys
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import addon_utils
 import bpy
@@ -169,6 +171,100 @@ class PrepareTests(unittest.TestCase):
             bpy.ops.object.remove_plate_projection()
         self.assertEqual(mesh.materials[mesh.polygons[0].material_index], material)
         self.assertEqual(set(mesh.attributes.keys()), attributes)
+
+    def test_appended_artist_slot_and_assignment_survive_removal(self):
+        bpy.ops.mesh.primitive_cube_add(location=(0, 0, -8))
+        obj = bpy.context.object
+        original = bpy.data.materials.new("Original plaster")
+        obj.data.materials.append(original)
+        self.assertEqual(bpy.ops.object.prepare_plate_fracture(), {'FINISHED'})
+        paint = bpy.data.materials.new("Paint added later")
+        obj.data.materials.append(paint)
+        trim = bpy.data.materials.new("Trim added later")
+        obj.data.materials.append(trim)
+        obj.active_material_index = 2
+        obj.data.polygons[2].material_index = 2
+        self.assertEqual(bpy.ops.object.remove_plate_projection(), {'FINISHED'})
+        self.assertEqual(list(obj.data.materials), [original, paint, trim])
+        self.assertEqual(obj.active_material, paint)
+        self.assertEqual([f.material_index for f in obj.data.polygons], [0, 0, 1, 0, 0, 0])
+
+    def test_new_artist_material_on_previously_slotless_wall(self):
+        bpy.ops.mesh.primitive_cube_add(location=(0, 0, -8))
+        obj = bpy.context.object
+        self.assertEqual(bpy.ops.object.prepare_plate_fracture(), {'FINISHED'})
+        paint = bpy.data.materials.new("Paint added after preparation")
+        obj.data.materials.append(paint)
+        obj.data.polygons[1].material_index = 1
+        self.assertEqual(bpy.ops.object.remove_plate_projection(), {'FINISHED'})
+        self.assertEqual(list(obj.data.materials), [None, paint])
+        self.assertEqual([f.material_index for f in obj.data.polygons], [0, 1, 0, 0, 0, 0])
+
+    def test_an_unused_projection_slot_cannot_confirm_existing_fracture_preparation(self):
+        self.obj.data.materials.append(bpy.data.materials.new("Artist finish"))
+        self.assertEqual(bpy.ops.object.prepare_plate_fracture(), {'FINISHED'})
+        self.obj.data.polygons[0].material_index = 0
+        with self.assertRaisesRegex(RuntimeError, "Remove the existing projection"):
+            bpy.ops.object.prepare_plate_fracture()
+        self.assertEqual(self.obj.data.polygons[0].material_index, 0)
+
+    def test_material_driven_shape_change_rolls_back_new_and_existing_preparation(self):
+        material = bpy.data.materials.new("Wall displacement mask")
+        self.obj.data.materials.append(material)
+        ng = bpy.data.node_groups.new("Move faces using original material", 'GeometryNodeTree')
+        ng.interface.new_socket(name="Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')
+        ng.interface.new_socket(name="Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
+        move = ng.nodes.new('GeometryNodeSetPosition')
+        select = ng.nodes.new('GeometryNodeMaterialSelection')
+        select.inputs['Material'].default_value = material
+        move.inputs['Offset'].default_value = (0, 0, 1)
+        ng.links.new(ng.nodes.new('NodeGroupInput').outputs[0], move.inputs['Geometry'])
+        ng.links.new(select.outputs[0], move.inputs['Selection'])
+        ng.links.new(move.outputs[0], ng.nodes.new('NodeGroupOutput').inputs[0])
+        self.obj.modifiers.new("Move plaster", 'NODES').node_group = ng
+        for existing in (False, True):
+            if existing:
+                self.assertEqual(bpy.ops.object.capture_plate_projection(), {'FINISHED'})
+            bpy.context.view_layer.update()
+            graph = bpy.context.evaluated_depsgraph_get()
+            before = np.array([tuple(v.co) for v in self.obj.evaluated_get(graph).data.vertices])
+            attrs = set(self.obj.data.attributes.keys())
+            modifiers = list(self.obj.modifiers.keys())
+            with self.assertRaisesRegex(RuntimeError, "modifier stack changes"):
+                bpy.ops.object.prepare_plate_fracture()
+            bpy.context.view_layer.update()
+            np.testing.assert_array_equal([tuple(v.co) for v in self.obj.evaluated_get(graph).data.vertices], before)
+            self.assertEqual(set(self.obj.data.attributes.keys()), attrs)
+            self.assertEqual(list(self.obj.modifiers.keys()), modifiers)
+            self.assertEqual(list(self.obj.data.materials), [material])
+
+    def test_mixed_prepare_batch_validates_media_once_and_keeps_existing_capture(self):
+        captured = self.obj
+        self.assertEqual(bpy.ops.object.capture_plate_projection(), {'FINISHED'})
+        fresh = [self.wall("Uncaptured " + name) for name in ('A', 'B')]
+        self.settings.target_mode = 'SELECTED'
+        self.settings.image = None
+        bpy.data.objects.remove(self.camera, do_unlink=True)
+        capture = importlib.import_module(MODULE + ".capture")
+        with patch.object(capture, "validate_capture_source", wraps=capture.validate_capture_source) as check:
+            self.assertEqual(bpy.ops.object.prepare_plate_fracture(), {'FINISHED'})
+            self.assertEqual(check.call_count, 1)
+        self.projected_corners(captured)
+        self.assertTrue(all(not obj.modifiers and not obj.material_slots for obj in fresh))
+
+    def test_prepared_mesh_reports_partial_coverage_after_manual_reassignment(self):
+        bpy.ops.mesh.primitive_cube_add(location=(0, 0, -8))
+        obj = bpy.context.object
+        paint = bpy.data.materials.new("Artist paint")
+        obj.data.materials.append(paint)
+        self.assertEqual(bpy.ops.object.prepare_plate_fracture(), {'FINISHED'})
+        obj.data.polygons[1].material_index = 0
+        messages = []
+        operator = importlib.import_module(MODULE + ".capture").PLATEPROJECTOR_OT_prepare_fracture
+        recorder = SimpleNamespace(report=lambda flag, message: messages.append(message))
+        self.assertEqual(operator.execute(recorder, bpy.context), {'FINISHED'})
+        self.assertIn("5 of 6 faces projected", messages[0])
+        self.assertEqual(obj.material_slots[obj.data.polygons[1].material_index].material, paint)
 
 
 if __name__ == "__main__":

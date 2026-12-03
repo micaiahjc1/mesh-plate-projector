@@ -3,7 +3,8 @@
 
 import os
 from pathlib import Path
-import re
+import errno
+import sys
 import tempfile
 
 import bmesh
@@ -12,8 +13,8 @@ import numpy as np
 from bpy.props import BoolProperty, EnumProperty, IntProperty, StringProperty
 from bpy_extras.io_utils import ExportHelper
 
-from .capture import NATIVE_TAG, prepared_projection, projection_modifier
-from .shader import validate_sequence_file
+from .capture import NATIVE_TAG, TAG, prepared_projection, projection_modifier
+from .shader import FRAME_DIGITS, sequence_path, validate_plate_file
 
 
 def _check_uv_coordinates(mesh, uv):
@@ -35,6 +36,8 @@ def _check_uv_islands(context, scene, obj, uv_name):
     # faces and whichever UV layer is active for rendering on the source mesh.
     mesh = obj.data
     mesh.uv_layers.active = mesh.uv_layers[uv_name]
+    scene.tool_settings.use_uv_select_sync = True
+    scene.tool_settings.mesh_select_mode = (False, False, True)
     with context.temp_override(scene=scene, view_layer=scene.view_layers[0], active_object=obj,
                                object=obj, selected_objects=[obj], selected_editable_objects=[obj]):
         bpy.ops.object.mode_set(mode='EDIT')
@@ -46,9 +49,8 @@ def _check_uv_islands(context, scene, obj, uv_name):
                 bpy.ops.uv.select_overlap(extend=False)
         finally:
             bpy.ops.object.mode_set(mode='OBJECT')
-    selected = mesh.uv_layers[uv_name].vertex_selection
-    flags = np.empty(len(selected), dtype=np.bool_)
-    selected.foreach_get('value', flags)
+    flags = np.empty(len(mesh.polygons), dtype=np.bool_)
+    mesh.polygons.foreach_get('select', flags)
     if flags.any():
         raise ValueError('The destination UV map has overlapping faces. Unwrap or repack its islands')
 
@@ -71,7 +73,14 @@ def _bake_pass(context, scene, obj, target, uv_name):
 def _projection_faces(source, evaluated):
     modifier = projection_modifier(source)
     group = modifier.node_group if modifier else None
-    plate = group.get('plate_material') if group else prepared_projection(source)
+    if group:
+        plate = group.get('plate_material')
+        attribute = evaluated.data.attributes.get(group[TAG])
+        if not attribute or attribute.domain != 'POINT' or attribute.data_type != 'FLOAT_VECTOR':
+            raise ValueError('The evaluated mesh is missing its captured coordinates. Recapture before exporting')
+    else:
+        native = prepared_projection(evaluated)
+        plate = native.original if native else None
     interior = group.get('keep_material') if group else None
     slots = [slot.material.original if slot.material else None for slot in evaluated.material_slots]
     plate_slots = {i for i, mat in enumerate(slots) if mat and mat == plate}
@@ -103,7 +112,35 @@ def _remove_interior_faces(mesh, interior_slots):
         edit.free()
 
 
-def _export(context, destination, width, height, image_format):
+def _publish_new_file(source, destination):
+    # Windows rename never replaces an existing destination. POSIX rename can.
+    if os.name == 'nt':
+        os.rename(source, destination)
+        return
+    try:
+        os.link(source, destination)
+    except OSError as error:
+        if error.errno not in {errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS, errno.EMLINK}:
+            raise
+        # FAT and some network volumes cannot hard-link. Both supported POSIX
+        # platforms also have an atomic no-replace variant of rename.
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        src, dst = os.fsencode(source), os.fsencode(destination)
+        if sys.platform == 'darwin' and hasattr(libc, 'renamex_np'):
+            result = libc.renamex_np(src, dst, 4)  # RENAME_EXCL
+        elif sys.platform.startswith('linux') and hasattr(libc, 'renameat2'):
+            result = libc.renameat2(-100, src, -100, dst, 1)  # AT_FDCWD, RENAME_NOREPLACE
+        else:
+            raise
+        if result != 0:
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code), str(destination))
+    else:
+        os.unlink(source)
+
+
+def _export(context, destination, width, height, image_format, replace_existing):
     source = context.active_object
     graph = context.evaluated_depsgraph_get()
     evaluated = source.evaluated_get(graph)
@@ -119,22 +156,21 @@ def _export(context, destination, width, height, image_format):
         raise ValueError('The visible material must be the captured projection')
     plate = plate_node.image
     if plate.filepath:
-        plate_file = Path(bpy.path.abspath(plate.filepath, library=plate.library)).resolve()
+        plate_file = Path(bpy.path.abspath(plate.filepath, library=plate.library))
         current_file = Path(bpy.path.abspath(plate.filepath_from_user(image_user=plate_node.image_user),
                                              library=plate.library)).resolve()
         output_file = destination.resolve()
-        if output_file in (plate_file, current_file):
+        if output_file in (plate_file.resolve(), current_file):
             raise ValueError('Choose a different filename from the source plate')
-        if plate.source == 'SEQUENCE' and output_file.parent == plate_file.parent:
-            # A confirmed overwrite must also protect other numbered source frames.
-            frame_name = re.sub(r'\d+(?!.*\d)', '#', plate_file.stem)
-            output_name = re.sub(r'\d+(?!.*\d)', '#', output_file.stem)
-            if Path(frame_name + plate_file.suffix) == Path(output_name + output_file.suffix):
-                raise ValueError('Choose a different filename from the source plate sequence')
         if plate.source == 'SEQUENCE':
-            validate_sequence_file(plate, current_file)
-        elif plate.source in {'FILE', 'MOVIE'} and not plate.packed_file and not current_file.is_file():
-            raise ValueError('Missing plate source file for this frame: ' + str(current_file))
+            # Build the frame name from the artist's path. Each sequence
+            # member may link to a master file with a different name.
+            for name in {destination.stem, output_file.stem}:
+                number = FRAME_DIGITS.search(name)
+                if number and sequence_path(plate_file, int(number.group())).resolve() == output_file:
+                    raise ValueError('Choose a different filename from the source plate sequence')
+        if plate.source in {'FILE', 'MOVIE', 'SEQUENCE'}:
+            validate_plate_file(plate, current_file)
     # The copied shader retains its original image-user frame start, duration and offset.
     temp_scene = mesh = obj = material = image = None
     temporary_path = None
@@ -204,7 +240,13 @@ def _export(context, destination, width, height, image_format):
                                                       suffix=destination.suffix)
         os.close(descriptor)
         image.save_render(temporary_path, scene=temp_scene)
-        os.replace(temporary_path, destination)
+        if replace_existing:
+            os.replace(temporary_path, destination)
+        else:
+            try:
+                _publish_new_file(temporary_path, destination)
+            except FileExistsError:
+                raise ValueError('Another file appeared at the output path during baking. Choose a new path or confirm replacement') from None
         temporary_path = None
     finally:
         if temporary_path is not None:
@@ -268,13 +310,14 @@ class PLATEPROJECTOR_OT_export_uv_texture(bpy.types.Operator, ExportHelper):
         if destination.suffix.lower() != self.filename_ext:
             self.report({'ERROR'}, 'Choose a filename ending in ' + self.filename_ext)
             return {'CANCELLED'}
-        if destination.exists() and not self.from_file_browser:
+        replace_existing = destination.exists()
+        if replace_existing and not self.from_file_browser:
             self.report({'ERROR'}, 'Choose a new path or confirm replacement in the file browser')
             return {'CANCELLED'}
         try:
             if not destination.parent.is_dir():
                 raise ValueError('Choose an existing output directory')
-            _export(context, destination, self.width, self.height, self.image_format)
+            _export(context, destination, self.width, self.height, self.image_format, replace_existing)
         except (OSError, RuntimeError, ValueError) as exc:
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}

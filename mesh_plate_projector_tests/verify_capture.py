@@ -526,6 +526,99 @@ class CaptureTests(unittest.TestCase):
         np.testing.assert_array_equal(attribute_vectors(result.data.attributes[source_name]),
                                       attribute_vectors(projected_attr(self.obj)))
 
+    def test_regular_recapture_and_removal_keep_coordinates_used_by_artist_override(self):
+        self.obj.data.materials.append(None)
+        self.obj.material_slots[0].link = 'OBJECT'
+        artist = bpy.data.materials.new("Artist coordinate reader")
+        artist.use_nodes = True
+        self.obj.material_slots[0].material = artist
+        for remove in (False, True):
+            self.capture()
+            attr = projected_attr(self.obj)
+            name, before = attr.name, attribute_vectors(attr)
+            artist.node_tree.nodes.new('ShaderNodeAttribute').attribute_name = name
+            if remove:
+                self.remove()
+            else:
+                self.capture()
+            self.assertIn(name, self.obj.data.attributes)
+            np.testing.assert_array_equal(attribute_vectors(self.obj.data.attributes[name]), before)
+
+    def test_loose_vertex_in_front_cannot_validate_faces_behind_projector(self):
+        mesh = self.obj.data
+        mesh.clear_geometry()
+        mesh.from_pydata([(-1,-1,2), (1,-1,2), (0,1,2), (0,0,-4)], [], [(0,1,2)])
+        before = set(mesh.attributes.keys())
+        for operator in (bpy.ops.object.capture_plate_projection, bpy.ops.object.prepare_plate_fracture):
+            with self.assertRaisesRegex(RuntimeError, "behind the projection camera"):
+                operator()
+            self.assertEqual(set(mesh.attributes.keys()), before)
+            self.assertFalse(self.obj.modifiers)
+
+    def test_removal_keeps_coordinates_used_by_geometry_modifier(self):
+        self.capture()
+        attr = projected_attr(self.obj)
+        name, before = attr.name, attribute_vectors(attr)
+        ng = bpy.data.node_groups.new("Artist mask modifier", 'GeometryNodeTree')
+        ng.interface.new_socket(name="Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')
+        ng.interface.new_socket(name="Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
+        source = ng.nodes.new('NodeGroupInput')
+        output = ng.nodes.new('NodeGroupOutput')
+        stored = ng.nodes.new('GeometryNodeInputNamedAttribute')
+        stored.data_type = 'FLOAT_VECTOR'
+        stored.inputs['Name'].default_value = name
+        preview = ng.nodes.new('GeometryNodeStoreNamedAttribute')
+        preview.data_type = 'FLOAT_VECTOR'
+        preview.inputs['Name'].default_value = "Artist output"
+        ng.links.new(source.outputs[0], preview.inputs['Geometry'])
+        ng.links.new(stored.outputs['Attribute'], preview.inputs['Value'])
+        ng.links.new(preview.outputs['Geometry'], output.inputs[0])
+        self.obj.modifiers.new("Artist mask", 'NODES').node_group = ng
+        self.remove()
+        np.testing.assert_array_equal(attribute_vectors(evaluated(self.obj).data.attributes["Artist output"]), before)
+
+        self.capture()
+        attr = projected_attr(self.obj)
+        another = attr.name
+        value = ng.nodes.new('FunctionNodeInputString')
+        value.string = another
+        ng.links.new(value.outputs[0], stored.inputs['Name'])
+        self.remove()
+        self.assertIn(another, self.obj.data.attributes)
+
+    def test_removal_keeps_coordinates_for_material_assigned_by_geometry_nodes(self):
+        self.capture()
+        name = projected_attr(self.obj).name
+        artist = bpy.data.materials.new("Generated surface")
+        artist.use_nodes = True
+        artist.node_tree.nodes.new('ShaderNodeAttribute').attribute_name = name
+        ng = bpy.data.node_groups.new("Assign material procedurally", 'GeometryNodeTree')
+        ng.interface.new_socket(name="Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')
+        ng.interface.new_socket(name="Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
+        assign = ng.nodes.new('GeometryNodeSetMaterial')
+        assign.inputs['Material'].default_value = artist
+        ng.links.new(ng.nodes.new('NodeGroupInput').outputs[0], assign.inputs['Geometry'])
+        ng.links.new(assign.outputs[0], ng.nodes.new('NodeGroupOutput').inputs[0])
+        self.obj.modifiers.new("Procedural finish", 'NODES').node_group = ng
+        self.remove()
+        self.assertEqual(effective_materials(self.obj), [artist])
+        self.assertIn(name, self.obj.data.attributes)
+
+    def test_cached_still_with_broken_disk_source_stops_fresh_captures(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "cached.png"
+            self.settings.image.filepath_raw = str(path)
+            self.settings.image.file_format = 'PNG'
+            self.settings.image.save()
+            still = bpy.data.images.load(str(path), check_existing=False)
+            self.settings.image = still
+            self.assertEqual(tuple(still.size), (64, 64))
+            path.write_bytes(b"damaged plate")
+            for operator in (bpy.ops.object.capture_plate_projection, bpy.ops.object.prepare_plate_fracture):
+                with self.assertRaisesRegex(RuntimeError, "decode"):
+                    operator()
+                self.assertFalse(self.obj.modifiers or self.obj.material_slots)
+
     def test_snapshot_world_alignment_with_shear(self):
         parent = bpy.data.objects.new("Scaled parent", None)
         self.scene.collection.objects.link(parent)

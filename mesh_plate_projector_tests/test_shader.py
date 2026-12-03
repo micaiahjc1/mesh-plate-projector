@@ -287,6 +287,18 @@ def media(directory):
             rgba = pixels(scene, directory)[6,6]
             assert np.max(abs(rgba[:3]-COLORS[3])) < .09, (label, frame, rgba)
         CHECKS.append(f'{label} playback trimmed to one frame')
+        settings.start_frame = -9
+        settings.first_source_frame = 2
+        for mode, expected in [('HOLD', {-12:2, -8:2, 2:2}), ('PLAY', {-12:1, -9:1, -8:2, 2:3})]:
+            settings.playback = mode
+            scene.frame_set(-8)
+            capture(scene, image)
+            for frame, index in expected.items():
+                scene.frame_set(frame)
+                rgba = pixels(scene, directory)[6,6]
+                np.testing.assert_allclose(rgba, (*COLORS[index], 1), atol=.09, rtol=0)
+            CHECKS.append(f'{label} {mode} across negative timeline frames')
+    settings.playback = 'PLAY'
     settings.first_source_frame = 2
     for start, expected in [(1048574, [(3,1), (1048573,1), (1048574,1)]),
                             (-1048574, [(-1048574,1), (-1048573,2), (3,3)])]:

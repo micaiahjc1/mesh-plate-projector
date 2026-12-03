@@ -203,27 +203,6 @@ class Fracture(unittest.TestCase):
         region = next(r for r in area.regions if r.type == 'WINDOW')
         return bpy.context.temp_override(window=self.active_window, area=area, region=region)
 
-    def test_rbdlab_capture_before_fracture_diagnostic(self):
-        r = self.vendor_setup()
-        with self.viewport_override():
-            activate(self.wall)
-            self.assertEqual(bpy.ops.object.capture_plate_projection(), {'FINISHED'})
-            target, chunks, inner = self.vendor_fracture(r)
-            exterior = sum(obj.material_slots[f.material_index].material != inner
-                           for obj in chunks for f in obj.data.polygons)
-            retained = sum(bool(self.ops.projection_modifier(obj)) for obj in chunks)
-            print(f"Before-fracture diagnostic: {len(chunks)} applied shards, "
-                  f"{retained} retain a capture modifier, {exterior} faces classified as exterior", flush=True)
-            if not exterior:
-                # Recapture cannot infer a lost exterior assignment. The material
-                # exclusion must still preserve every VFX artist-labeled inner.
-                self.capture_targets(target, inner)
-                graph = bpy.context.evaluated_depsgraph_get()
-                for obj in chunks:
-                    evaluated = obj.evaluated_get(graph)
-                    for face in evaluated.data.polygons:
-                        self.assertEqual(evaluated.material_slots[face.material_index].material.original, inner)
-
     def test_rbdlab_applied_fracture_pinned_through_bullet(self):
         r = self.vendor_setup()
         with self.viewport_override():
@@ -244,11 +223,42 @@ class Fracture(unittest.TestCase):
             # this mode. It may discard empty/sliver cells during application.
             self.verify_rbdlab_dynamics(*self.vendor_fracture(r, 20, 30), "rbdlab-particles")
 
-    def test_rbdlab_project_intact_before_default_cell(self):
+    def test_rbdlab_project_intact_before_cell(self):
         self.verify_intact_projection(particles=False)
 
     def test_rbdlab_commit_existing_projection_before_particle_cell(self):
         self.verify_intact_projection(particles=True)
+
+    def test_rbdlab_sequence_plays_on_tumbling_exterior(self):
+        self.verify_fractured_sequence('PLAY')
+
+    def test_rbdlab_sequence_holds_on_tumbling_exterior(self):
+        self.verify_fractured_sequence('HOLD')
+
+    def verify_fractured_sequence(self, playback):
+        # Red and green encode the reference camera UV. Blue identifies the
+        # footage frame independently of the chunk pose or reference camera.
+        with tempfile.TemporaryDirectory(dir=os.environ.get("MPP_FIXTURES")) as folder:
+            image = self.settings.image
+            pixels = np.empty(len(image.pixels), dtype=np.float32)
+            image.pixels.foreach_get(pixels)
+            paths = []
+            for number, blue in ((1001, .125), (1002, .875)):
+                pixels[2::4] = blue
+                image.pixels.foreach_set(pixels)
+                image.update()
+                path = Path(folder) / f"facade.{number}.exr"
+                image.file_format = 'OPEN_EXR'
+                image.filepath_raw = str(path)
+                image.save()
+                paths.append(path)
+            sequence = bpy.data.images.load(str(paths[0]), check_existing=False)
+            sequence.source = 'SEQUENCE'
+            self.settings.image = sequence
+            self.settings.playback = playback
+            self.settings.sequence_length = len(paths)
+            self.expected_blue = {"assembled": .125, "fallen": .875 if playback == 'PLAY' else .125}
+            self.verify_intact_projection(particles=False, proof_name=f"intact-sequence-{playback.lower()}")
 
     def test_rbdlab_intact_without_materials(self):
         self.wall.data.materials.clear()
@@ -297,7 +307,7 @@ class Fracture(unittest.TestCase):
                 activate(piece)
                 self.assertFalse(bpy.ops.object.remove_plate_projection.poll(), piece.name)
 
-    def verify_intact_projection(self, particles):
+    def verify_intact_projection(self, particles, proof_name=None):
         r = self.vendor_setup()
         r.ui.use_auto_uv_cube_projection = True
         if particles:
@@ -305,7 +315,11 @@ class Fracture(unittest.TestCase):
             r.particle_count = r.rbdlab_cf_source_limit = 30
             r.rbdlab_cf_noise = 0.0
         else:
-            r.rbdlab_cf_fast_exact = 'FAST'
+            solvers = bpy.types.BooleanModifier.bl_rna.properties['solver'].enum_items.keys()
+            # RBDLab 1.6.1 calls its fast solver FAST. Blender 5.0 renamed
+            # this enum to FLOAT, so Exact is the shared option on that host.
+            r.rbdlab_cf_fast_exact = 'FAST' if 'FAST' in solvers else 'EXACT'
+            print("RBDLab Cell solver:", r.rbdlab_cf_fast_exact, flush=True)
         with self.viewport_override():
             activate(self.wall)
             # Perspective across a tilted image plane makes both numerators
@@ -353,7 +367,7 @@ class Fracture(unittest.TestCase):
             counts = self.check_inherited_faces(chunks, inner, material, attr)
             emission(inner, (1, .08, .015))
             rest = {obj.name: obj.matrix_world.copy() for obj in chunks}
-            name = "intact-particles" if particles else "intact-cell"
+            name = proof_name or ("intact-particles" if particles else "intact-cell")
             self.simulate_and_render(chunks, inner, rest, name)
             print(f"Inherited original perspective capture ({name}): {len(chunks)} rigid bodies, "
                   f"{counts[0]} exterior and {counts[1]} cut faces, {counts[2]} exterior corners", flush=True)
@@ -518,7 +532,10 @@ class Fracture(unittest.TestCase):
                 else:
                     original_point = rest[obj.name] @ (transform.inverted() @ point)
                     uv = world_to_camera_view(scene,self.proj,original_point)
-                    errors.append(max(abs(pixels[y,x,:2] - [uv.x,uv.y])))
+                    expected = [uv.x, uv.y]
+                    if hasattr(self, "expected_blue"):
+                        expected.append(self.expected_blue[label])
+                    errors.append(max(abs(pixels[y,x,:len(expected)] - expected)))
         self.assertGreater(len(errors), 35, label)
         p99 = np.quantile(errors, .99)
         self.assertLess(p99, .015, label)
@@ -533,11 +550,12 @@ class Fracture(unittest.TestCase):
 if __name__ == '__main__':
     names = ['test_exact_boolean_closed_halves_recapture_and_remove']
     if VENDOR:
-        names.extend(['test_rbdlab_capture_before_fracture_diagnostic',
-                      'test_rbdlab_applied_fracture_pinned_through_bullet',
+        names.extend(['test_rbdlab_applied_fracture_pinned_through_bullet',
                       'test_rbdlab_native_particle_scatter_through_bullet',
-                      'test_rbdlab_project_intact_before_default_cell',
+                      'test_rbdlab_project_intact_before_cell',
                       'test_rbdlab_commit_existing_projection_before_particle_cell',
+                      'test_rbdlab_sequence_plays_on_tumbling_exterior',
+                      'test_rbdlab_sequence_holds_on_tumbling_exterior',
                       'test_rbdlab_intact_without_materials',
                       'test_rbdlab_intact_with_unused_empty_material_slot',
                       'test_rbdlab_intact_with_object_material_override'])

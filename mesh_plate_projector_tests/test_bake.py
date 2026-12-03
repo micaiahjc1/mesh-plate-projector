@@ -247,12 +247,13 @@ class BakeTests(unittest.TestCase):
         self.camera.data.lens = 36
         self.plane.rotation_euler.y = math.radians(55)
         mesh = self.plane.data
-        render_map = mesh.uv_layers.active
+        render_name = mesh.uv_layers.active.name
         alternate = mesh.uv_layers.new(name='Other UV')
         for corner in alternate.uv:
             corner.vector = (1.4, 3)
         mesh.uv_layers.active = alternate
-        render_map.active_render = True
+        # Adding a UV layer may reallocate Blender's custom data.
+        mesh.uv_layers[render_name].active_render = True
         # Encode source texel coordinates in linear red/green on a 32x32 float plate.
         n = 32
         src = bpy.data.images.new('XY coordinates', n, n, alpha=True, float_buffer=True)
@@ -270,8 +271,8 @@ class BakeTests(unittest.TestCase):
             camera_xy = world_to_camera_view(self.scene, self.camera, self.plane.matrix_world @ local)
             expected = [math.floor(camera_xy.x*n)/n, math.floor(camera_xy.y*n)/n, 0, 1]
             np.testing.assert_allclose(baked[v, u], expected, atol=.001)
-        self.assertEqual(mesh.uv_layers.active.name, alternate.name)
-        self.assertTrue(render_map.active_render)
+        self.assertEqual(mesh.uv_layers.active.name, 'Other UV')
+        self.assertTrue(mesh.uv_layers[render_name].active_render)
 
     def test_packed_plate_with_missing_source(self):
         self.plate.pack()
@@ -310,6 +311,32 @@ class BakeTests(unittest.TestCase):
         self.assertEqual(sentinel.read_bytes(), b'sentinel')
         self.assertEqual(sorted(p.name for p in self.folder.iterdir()), ['old.png', 'plate.png'])
 
+    def test_file_created_during_export_survives_with_no_temp_files(self):
+        self.capture()
+        for browser in (False, True):
+            with self.subTest(from_file_browser=browser):
+                target = self.folder / f'late-{browser}.png'
+                before = set(self.folder.iterdir())
+                mkstemp = bake.tempfile.mkstemp
+
+                def other_writer(*args, **kwargs):
+                    # Both Cycles passes finished, but the export is still unpublished.
+                    target.write_bytes(b'another completed export')
+                    return mkstemp(*args, **kwargs)
+
+                with patch.object(bake.tempfile, 'mkstemp', side_effect=other_writer):
+                    with self.assertRaises(RuntimeError):
+                        self.export(target.name, from_file_browser=browser)
+                self.assertEqual(target.read_bytes(), b'another completed export')
+                self.assertEqual(set(self.folder.iterdir()), before | {target})
+
+    def test_preexisting_output_can_be_replaced_after_confirmation(self):
+        self.capture()
+        target = self.folder / 'confirmed.png'
+        target.write_bytes(b'previous export')
+        self.export(target.name, from_file_browser=True)
+        self.assertEqual(target.read_bytes()[:8], b'\x89PNG\r\n\x1a\n')
+
     def test_bake_failure_cleans_data(self):
         self.capture()
         with patch.object(bake, '_bake_pass', side_effect=RuntimeError('injected Cycles error')):
@@ -345,6 +372,102 @@ class BakeTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'source plate'):
             self.export('shot1003.png', from_file_browser=True)
 
+    def test_unnumbered_sequence_base_protects_later_source_frame(self):
+        base = self.folder / 'take.png'
+        for name, color in [('take.png', (255, 0, 0, 255)), ('take1.png', (255, 0, 0, 255)),
+                            ('take2.png', (0, 255, 0, 255))]:
+            png(self.folder / name, color)
+        seq = bpy.data.images.load(str(base))
+        seq.source = 'SEQUENCE'
+        self.scene.plate_projector.sequence_length = 2
+        self.capture(seq)
+        next_frame = self.folder / 'take2.png'
+        original = next_frame.read_bytes()
+        with self.assertRaisesRegex(RuntimeError, 'source plate'):
+            self.export(next_frame.name, from_file_browser=True)
+        self.assertEqual(next_frame.read_bytes(), original)
+
+    def test_sequence_with_padding_allows_independent_output_name(self):
+        seq = self.sequence()
+        self.capture(seq)
+        # Blender's four-digit pattern cannot resolve "shot1.png".
+        path = self.export('shot1.png')
+        np.testing.assert_allclose(self.read(path)[16,16], [1,0,0,1], atol=.01)
+
+    def test_sequence_with_linked_anchor_protects_later_frame(self):
+        seq = self.sequence()
+        self.scene.frame_set(10)
+        self.capture(seq)
+        anchor = self.folder / 'shot1001.png'
+        master = self.folder / 'master.png'
+        shutil.copyfile(anchor, master)
+        second = self.folder / 'shot1002.png'
+        approved = second.read_bytes()
+        # Windows can require an elevated privilege to create file symlinks.
+        # Model a link at the filesystem-resolution boundary on every host.
+        resolve = Path.resolve
+        def follow_anchor(path, *args, **kwargs):
+            return resolve(master if path == anchor else path, *args, **kwargs)
+        with patch.object(Path, 'resolve', follow_anchor):
+            with self.assertRaisesRegex(RuntimeError, 'source plate'):
+                self.export(second.name, from_file_browser=True)
+        self.assertEqual(second.read_bytes(), approved)
+
+    def test_export_preserves_preselected_source_uvs(self):
+        self.capture()
+        mesh = self.plane.data
+        if hasattr(mesh.uv_layers.active, 'vertex_selection'):
+            selection = mesh.uv_layers.active.vertex_selection
+        else:
+            attr = mesh.attributes.get('.uv_select_vert')
+            if attr is None:
+                attr = mesh.attributes.new('.uv_select_vert', 'BOOLEAN', 'CORNER')
+            selection = attr.data
+        flags = [True, False, True, False]
+        selection.foreach_set('value', flags)
+        result = self.read(self.export())[16,16]
+        np.testing.assert_allclose(result, [.2524, .1255, .0627, 128/255], atol=.007)
+        self.assertEqual([entry.value for entry in selection], flags)
+
+    def test_unused_prepared_material_slot_does_not_hide_visible_plate(self):
+        self.scene.plate_projector.image = self.plate
+        self.assertEqual(bpy.ops.object.prepare_plate_fracture(), {'FINISHED'})
+        mesh = self.plane.data
+        visible = mesh.materials[mesh.polygons[0].material_index]
+        unused = visible.copy()
+        mesh.materials[0] = unused
+        mesh.materials.append(visible)
+        mesh.polygons[0].material_index = len(mesh.materials) - 1
+        bpy.context.view_layer.update()
+        result = self.read(self.export())[16,16]
+        np.testing.assert_allclose(result, [.2524, .1255, .0627, 128/255], atol=.007)
+
+    def test_joined_mesh_with_two_assigned_plates_preserves_existing_output(self):
+        self.scene.plate_projector.image = self.plate
+        self.assertEqual(bpy.ops.object.prepare_plate_fracture(), {'FINISHED'})
+        bpy.ops.mesh.primitive_plane_add(size=1, location=(0,0,-5))
+        second = bpy.context.object
+        self.assertEqual(bpy.ops.object.prepare_plate_fracture(), {'FINISHED'})
+        self.plane.select_set(True)
+        self.assertEqual(bpy.ops.object.join(), {'FINISHED'})
+        self.assertEqual(bpy.context.object, second)
+        target = self.folder / 'approved.png'
+        target.write_bytes(b'prior output')
+        with self.assertRaisesRegex(RuntimeError, 'Multiple prepared plates'):
+            self.export(target.name, from_file_browser=True)
+        self.assertEqual(target.read_bytes(), b'prior output')
+
+    def test_missing_capture_coordinates_preserve_previous_output(self):
+        self.capture()
+        prior = self.export('approved.exr')
+        approved = prior.read_bytes()
+        group = addon.projection_modifier(self.plane).node_group
+        mesh = self.plane.data
+        mesh.attributes.remove(mesh.attributes[group['mesh_plate_projector_attribute']])
+        with self.assertRaisesRegex(RuntimeError, 'coordinates'):
+            self.export(prior.name, from_file_browser=True)
+        self.assertEqual(prior.read_bytes(), approved)
+
     def test_sequence_missing_frame(self):
         seq = self.sequence()
         self.capture(seq)
@@ -367,6 +490,15 @@ class BakeTests(unittest.TestCase):
         self.assertEqual(prior.read_bytes(), prior_bytes)
         png(self.folder / 'shot1002.png', (0, 255, 0, 255))
         np.testing.assert_allclose(self.read(self.export('retry.exr'))[16, 16], [0, 1, 0, 1], atol=.01)
+
+    def test_still_damaged_since_capture_preserves_previous_output(self):
+        self.capture()
+        prior = self.export('approved.exr')
+        approved = prior.read_bytes()
+        self.plate_path.write_bytes(b'damaged after capture')
+        with self.assertRaisesRegex(RuntimeError, 'plate.png'):
+            self.export(prior.name, from_file_browser=True)
+        self.assertEqual(prior.read_bytes(), approved)
 
     def test_linked_sequence_resolves_source_relative_to_library(self):
         source_dir = self.folder / 'library'

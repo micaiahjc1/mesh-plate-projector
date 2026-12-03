@@ -2,12 +2,12 @@
 
 Run this suite against the same ZIP you would install through Blender Preferences. The runner creates disposable Blender profiles and temporary media in the current directory. It checks each installed file against the archive before running the geometry and render tests.
 
-Use Python 3.8 or later, Blender 4.2, and FFmpeg with H.264 and FFV1 encoding on the executable search path. FFmpeg creates the test movies. Artists installing the add-on need only Blender and the extension ZIP.
+Use Python 3.8 or later, a [tested Blender version](../docs/1.3.1-regression-audit.md), and FFmpeg with H.264 and FFV1 encoding on the executable search path. FFmpeg creates the test movies. Artists installing the add-on need only Blender and the extension ZIP.
 
 From the directory containing the release archives, run the following command with your Blender executable path.
 
 ```text
-python mesh_plate_projector_tests/run_tests.py "/path/to/blender" mesh_plate_projector-1.3.0.zip --ui
+python mesh_plate_projector_tests/run_tests.py "/path/to/blender" mesh_plate_projector-1.3.1.zip --ui
 ```
 
 On Windows, a typical executable path is `C:\Program Files\Blender Foundation\Blender 4.2\blender.exe`. Use an ordinary writable directory for the fixtures. `--scratch` accepts an alternate directory. `--previous` additionally creates a capture with the older release, upgrades the installation, reopens that file and exercises export, recapture and removal. The default run uses background Blender for the numerical and workflow checks. `--ui` also opens a separate Blender window and drives its sidebar and native file dialogs with Blender's test event queue.
@@ -28,4 +28,4 @@ Use `--only` with `workflow`, `capture`, `batch`, `shader`, `bake`, `interior`, 
 
 ### RBDLab integration
 
-With a local RBDLab installation, add `--rbdlab-addons "/path/to/scripts/addons"` to test RBDLab's own Cell Fracture, Apply Fracture and Add Rigid Bodies operators. On Blender 4.3 or later, also pass `--rbdlab-boolean` to exercise RBDLab's Boolean Fracture mode. Point the path at the parent directory containing the `RBDLab` package. The tests use generated geometry and separate Blender preferences. The extension itself has no RBDLab dependency.
+With a local RBDLab installation, add `--rbdlab-addons "/path/to/scripts/addons"` to test RBDLab's own Cell Fracture, Apply Fracture and Add Rigid Bodies operators. The sequence tests check both **Play** and **Hold Frame** after 38 frames of rigid-body simulation. Independent color channels identify the camera coordinates and footage frame on the tumbling exterior. On Blender 4.3 or later, also pass `--rbdlab-boolean` to exercise RBDLab's Boolean Fracture mode. Point the path at the parent directory containing the `RBDLab` package. The tests use generated geometry and separate Blender preferences. The extension itself has no RBDLab dependency.

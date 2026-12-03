@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-import os
+from pathlib import Path
 
 import bpy
 from bpy.props import BoolProperty, CollectionProperty, EnumProperty, IntProperty, PointerProperty, StringProperty
@@ -14,6 +14,7 @@ from .capture import (
     projection_modifier,
 )
 from .bake import PLATEPROJECTOR_OT_export_uv_texture
+from .shader import validate_plate_file
 from .targets import projection_targets
 
 
@@ -82,18 +83,15 @@ class PLATEPROJECTOR_OT_open(bpy.types.Operator, ImportHelper):
         plate = None
         try:
             plate = bpy.data.images.load(filepath, check_existing=True)
-            if not all(plate.size):
-                # Blender can report 0 × 0 for a valid sequence without an
-                # ImageUser. Decode the selected file directly in that case.
-                if plate.source != 'SEQUENCE':
-                    raise ValueError("Blender could not decode this plate")
-                probe = bpy.data.images.load(filepath, check_existing=False)
-                try:
-                    if not all(probe.size):
-                        raise ValueError("Blender could not decode this sequence frame")
-                finally:
-                    bpy.data.images.remove(probe)
-        except (RuntimeError, ValueError) as error:
+            if len(bpy.data.images) == image_count:
+                # Cached pixels can outlive the external file. Validate before
+                # reloading a clean datablock so a failed open leaves it intact.
+                validate_plate_file(plate, Path(filepath))
+                if plate.source in {'FILE', 'MOVIE'} and not (plate.packed_file or plate.is_dirty or plate.library):
+                    plate.reload()
+            elif not all(plate.size):
+                raise ValueError("Blender could not decode this plate")
+        except (OSError, RuntimeError, ValueError) as error:
             if plate is not None and len(bpy.data.images) > image_count and not plate.users:
                 bpy.data.images.remove(plate)
             self.report({'ERROR'}, str(error))
@@ -102,7 +100,7 @@ class PLATEPROJECTOR_OT_open(bpy.types.Operator, ImportHelper):
         if plate.source == 'SEQUENCE' and plate != settings.image:
             settings.sequence_length = max(1, plate.frame_duration)
         settings.image = plate
-        self.report({'INFO'}, "Loaded " + os.path.basename(self.filepath))
+        self.report({'INFO'}, "Loaded " + Path(filepath).name)
         return {'FINISHED'}
 
 
@@ -144,7 +142,6 @@ class PLATEPROJECTOR_PT_panel(bpy.types.Panel):
         layout = self.layout
         s = context.scene
         settings = s.plate_projector
-        obj = context.active_object
         layout.prop(settings, "camera")
         if settings.camera is None:
             name = s.camera.name if s.camera else "Choose a camera"
@@ -178,11 +175,12 @@ class PLATEPROJECTOR_PT_panel(bpy.types.Panel):
 
         targets = projection_targets(context)
         batch = settings.target_mode != 'ACTIVE'
+        obj = context.active_object if batch else next(iter(targets), None)
         active_mod = projection_modifier(obj)
         native = prepared_projection(obj)
-        captured = sum(projection_modifier(target) is not None for target in targets) if batch else bool(active_mod)
-        removable = sum(bool(projection_modifier(t) or can_remove_prepared(t)) for t in targets) if batch else bool(
-            active_mod or can_remove_prepared(obj))
+        uncaptured = [target for target in targets if not projection_modifier(target)]
+        captured = len(targets) - len(uncaptured)
+        removable = captured + sum(can_remove_prepared(target) for target in uncaptured)
         if context.mode != 'OBJECT':
             layout.label(text="Switch to Object Mode to capture", icon='INFO')
         elif batch:
@@ -202,13 +200,9 @@ class PLATEPROJECTOR_PT_panel(bpy.types.Panel):
         copy_label = "Capture Evaluated Copies" if batch else "Capture Evaluated Copy"
         col.operator("object.capture_plate_projection", text=copy_label, icon='DUPLICATE').as_copy = True
         fracture = layout.row()
-        fracture.enabled = bool(col.enabled or captured or (native if not batch else any(
-            prepared_projection(target) for target in targets)))
+        fracture.enabled = bool(col.enabled or captured or any(prepared_projection(t) for t in uncaptured))
         fracture.operator("object.prepare_plate_fracture", text="Project for Fracture", icon='MOD_BOOLEAN')
 
-        if batch and removable:
-            noun = "Projection" if removable == 1 else "Projections"
-            layout.operator("object.remove_plate_projection", text=f"Remove {removable} {noun}", icon='X')
         if active_mod and not batch:
             tree = active_mod.node_group
             layout.label(text=f"Captured at {tree.get('capture_frame')} · {tree.get('source_camera')}")
@@ -217,8 +211,10 @@ class PLATEPROJECTOR_PT_panel(bpy.types.Panel):
         if active_mod or native:
             export = "Export Active Mesh UV Texture…" if batch else "Export UV Texture…"
             layout.operator("object.export_plate_uv_texture", text=export, icon='EXPORT')
-        if removable and not batch:
-            layout.operator("object.remove_plate_projection", icon='X')
+        if removable:
+            noun = "Projection" if removable == 1 else "Projections"
+            label = f"Remove {removable} {noun}" if batch else "Remove Projection"
+            layout.operator("object.remove_plate_projection", text=label, icon='X')
 
 
 classes = (

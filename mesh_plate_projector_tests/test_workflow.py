@@ -39,10 +39,10 @@ def setup_scene():
     return scene, obj, cam
 
 
-def make_plate(name="plate.1001.png"):
+def make_plate(name="plate.1001.png", size=(8, 8)):
     path = WORK / name
-    image = bpy.data.images.new("Fixture", width=8, height=8, alpha=True)
-    image.pixels[:] = [0.8, 0.4, 0.1, 1.0] * 64
+    image = bpy.data.images.new("Fixture", width=size[0], height=size[1], alpha=True)
+    image.pixels[:] = [0.8, 0.4, 0.1, 1.0] * (size[0] * size[1])
     image.filepath_raw = str(path)
     image.file_format = 'PNG'
     image.save()
@@ -95,6 +95,51 @@ class Workflow(unittest.TestCase):
         self.assertEqual(bpy.ops.image.open_projection_plate(filepath=str(path)), {'FINISHED'})
         self.assertEqual(self.settings.image, seq)
         self.assertEqual(self.settings.sequence_length, 24)
+
+    def test_reopen_cached_plate_rejects_disk_damage_and_reads_repaired_file(self):
+        path = make_plate("disk.1001.png")
+        self.assertEqual(bpy.ops.image.open_projection_plate(filepath=str(path)), {'FINISHED'})
+        original = self.settings.image
+        fallback = bpy.data.images.new("Keep selected", 4, 4)
+        self.settings.image = fallback
+        before = list(bpy.data.images)
+        path.unlink()
+        for bad_file in ("missing", "corrupt"):
+            with self.subTest(bad_file=bad_file):
+                if bad_file == "corrupt":
+                    path.write_bytes(b"damaged plate")
+                with self.assertRaises(RuntimeError):
+                    bpy.ops.image.open_projection_plate(filepath=str(path))
+                self.assertEqual(self.settings.image, fallback)
+                self.assertEqual(list(bpy.data.images), before)
+        make_plate(path.name, (16, 4))
+        self.assertEqual(bpy.ops.image.open_projection_plate(filepath=str(path)), {'FINISHED'})
+        self.assertEqual(self.settings.image, original)
+        self.assertEqual(list(original.size), [16, 4])
+
+    def test_reopen_packed_plate_after_source_is_removed(self):
+        path = make_plate("packed.1001.png")
+        self.assertEqual(bpy.ops.image.open_projection_plate(filepath=str(path)), {'FINISHED'})
+        image = self.settings.image
+        image.pack()
+        path.unlink()
+        self.settings.image = None
+        self.assertEqual(bpy.ops.image.open_projection_plate(filepath=str(path)), {'FINISHED'})
+        self.assertEqual(self.settings.image, image)
+        self.assertEqual(list(image.size), [8, 8])
+
+    def test_reopen_existing_plate_keeps_unsaved_paint(self):
+        path = make_plate("paint.png")
+        self.assertEqual(bpy.ops.image.open_projection_plate(filepath=str(path)), {'FINISHED'})
+        image = self.settings.image
+        image.pixels[0] = 0.02
+        image.update()
+        edited_pixel = image.pixels[0]
+        self.assertTrue(image.is_dirty)
+        self.assertEqual(bpy.ops.image.open_projection_plate(filepath=str(path)), {'FINISHED'})
+        self.assertEqual(self.settings.image, image)
+        self.assertEqual(image.pixels[0], edited_pixel)
+        self.assertTrue(image.is_dirty)
 
     def test_failed_batch_recapture_preserves_existing_projection_and_retry(self):
         capture = importlib.import_module(MODULE + ".capture")
@@ -238,11 +283,26 @@ class Workflow(unittest.TestCase):
         self.assertFalse(bpy.ops.object.remove_plate_projection.poll())
 
     def test_unregister_reregister(self):
-        addon_utils.disable(MODULE)
-        self.assertFalse(hasattr(bpy.types.Scene, "plate_projector"))
-        self.assertIsNotNone(addon_utils.enable(MODULE))
-        self.assertTrue(hasattr(bpy.types.Scene, "plate_projector"))
-        self.assertTrue(bpy.ops.object.capture_plate_projection.poll())
+        collection = bpy.data.collections.new("Saved wall targets")
+        self.scene.collection.children.link(collection)
+        collection.objects.link(self.obj)
+        self.settings.target_mode = 'COLLECTIONS'
+        self.settings.target_collections.add().collection = collection
+        plate = bpy.data.images.load(str(make_plate("persist.png")))
+        self.settings.image = plate
+        self.assertEqual(bpy.ops.object.prepare_plate_fracture(), {'FINISHED'})
+        projected = self.obj.material_slots[self.obj.data.polygons[0].material_index].material
+        for _ in range(2):
+            addon_utils.disable(MODULE)
+            self.assertFalse(hasattr(bpy.types.Scene, "plate_projector"))
+            self.assertIsNotNone(addon_utils.enable(MODULE))
+            settings = self.scene.plate_projector
+            self.assertEqual(settings.image, plate)
+            self.assertEqual(settings.target_mode, 'COLLECTIONS')
+            self.assertEqual(settings.target_collections[0].collection, collection)
+            self.assertEqual(self.obj.material_slots[self.obj.data.polygons[0].material_index].material, projected)
+            self.assertTrue(bpy.ops.object.remove_plate_projection.poll())
+        self.assertEqual(bpy.ops.object.remove_plate_projection(), {'FINISHED'})
 
     def test_save_for_independent_reopen(self):
         self.settings.image = bpy.data.images.load(str(make_plate()))

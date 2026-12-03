@@ -8,19 +8,21 @@ def projection_targets(context):
     settings = context.scene.plate_projector
     if context.mode != 'OBJECT':
         return []
-    if settings.target_mode == 'ACTIVE':
-        obj = context.active_object
-        return [obj] if obj is not None and obj.type == 'MESH' else []
     if settings.target_mode == 'SELECTED':
         return [obj for obj in context.selected_objects if obj.type == 'MESH']
 
+    view_layer = context.view_layer
+    space = context.space_data
+    viewport = space if space and space.type == 'VIEW_3D' else None
+    if settings.target_mode == 'ACTIVE':
+        obj = context.active_object
+        if obj and obj.type == 'MESH' and obj.visible_get(view_layer=view_layer, viewport=viewport):
+            return [obj]
+        return []
     chosen = {row.collection for row in settings.target_collections if row.collection}
     if not chosen:
         return []
     found = {}
-    view_layer = context.view_layer
-    space = context.space_data
-    viewport = space if space and space.type == 'VIEW_3D' else None
     # Walk LayerCollections so an excluded/hidden membership cannot capture an
     # object merely because it is also visible through a different collection.
     root = view_layer.layer_collection
